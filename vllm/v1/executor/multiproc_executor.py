@@ -16,7 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
-from multiprocessing.connection import Connection
+from multiprocessing.connection import _ConnectionBase
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockType
 from threading import Thread
@@ -752,8 +752,8 @@ class UnreadyWorkerProcHandle:
 
     proc: BaseProcess
     rank: int
-    ready_pipe: Connection
-    death_writer: Connection | None = None
+    ready_pipe: _ConnectionBase
+    death_writer: _ConnectionBase | None = None
 
 
 @dataclass(slots=True)
@@ -766,7 +766,7 @@ class WorkerProcHandle:
     # the peer worker process i writes to MQ
     # `peer_worker_response_mqs[i]`
     peer_worker_response_mqs: list[MessageQueue | None]
-    death_writer: Connection | None = None
+    death_writer: _ConnectionBase | None = None
 
     @classmethod
     def from_unready_handle(
@@ -978,7 +978,7 @@ class WorkerProc:
         while pipes:
             ready = multiprocessing.connection.wait(pipes.keys())
             for pipe in ready:
-                assert isinstance(pipe, Connection)
+                assert isinstance(pipe, _ConnectionBase)
                 try:
                     # Wait until the WorkerProc is ready.
                     unready_proc_handle = pipes.pop(pipe)

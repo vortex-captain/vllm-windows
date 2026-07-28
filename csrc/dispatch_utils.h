@@ -124,13 +124,19 @@
     __VA_ARGS__();                                                         \
   }
 
+#ifdef _WIN32
+#define VLLM_BOOL_STATIC static
+#else
+#define VLLM_BOOL_STATIC
+#endif
+
 // Boolean dispatch
 #define VLLM_STABLE_DISPATCH_BOOL(expr, const_expr, ...) \
   if (expr) {                                            \
-    constexpr bool const_expr = true;                    \
+    VLLM_BOOL_STATIC constexpr bool const_expr = true;   \
     __VA_ARGS__();                                       \
   } else {                                               \
-    constexpr bool const_expr = false;                   \
+    VLLM_BOOL_STATIC constexpr bool const_expr = false;  \
     __VA_ARGS__();                                       \
   }
 

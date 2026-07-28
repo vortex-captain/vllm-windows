@@ -100,8 +100,13 @@ __global__ void merge_attn_states_kernel(
                            token_idx * prefix_lse_token_stride];
   float s_lse = suffix_lse[head_idx * suffix_lse_head_stride +
                            token_idx * suffix_lse_token_stride];
+#ifdef _WIN32
+  p_lse = ::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
+  s_lse = ::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
+#else
   p_lse = std::isinf(p_lse) ? -std::numeric_limits<float>::infinity() : p_lse;
   s_lse = std::isinf(s_lse) ? -std::numeric_limits<float>::infinity() : s_lse;
+#endif
 
   const float max_lse = fmaxf(p_lse, s_lse);
 
@@ -113,7 +118,11 @@ __global__ void merge_attn_states_kernel(
      prefix_output (expected to be all zeros) and prefix_lse (-inf) to fix
      this problem.
   */
+#ifdef _WIN32
+  if (::isinf(max_lse)) {
+#else
   if (std::isinf(max_lse)) {
+#endif
     if (pack_offset < head_size) {
       input_pack_t p_out_pack = reinterpret_cast<const input_pack_t*>(
           prefix_head_ptr)[pack_offset / pack_size];

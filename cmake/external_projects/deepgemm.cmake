@@ -86,6 +86,20 @@ else()
   message(STATUS "DeepGEMM is available at ${deepgemm_SOURCE_DIR}")
 endif()
 
+if(WIN32)
+  vllm_apply_patch(DeepGEMM "${deepgemm_SOURCE_DIR}"
+    "${CMAKE_CURRENT_LIST_DIR}/../patches/deepgemm-windows.patch")
+  vllm_apply_patch(DeepJIT "${deepgemm_SOURCE_DIR}/third-party/deep_jit"
+    "${CMAKE_CURRENT_LIST_DIR}/../patches/deepjit-windows.patch")
+  if(EXISTS "${deepgemm_SOURCE_DIR}/scripts/apply_cutlass_patch.py")
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}"
+              "${deepgemm_SOURCE_DIR}/scripts/apply_cutlass_patch.py"
+              "${deepgemm_SOURCE_DIR}/third-party/cutlass"
+      COMMAND_ERROR_IS_FATAL ANY)
+  endif()
+endif()
+
 # DeepGEMM requires CUDA 12.3+ for SM90, 12.9+ for SM100 (official upstream),
 # and 12.8+ for SM120 / SM12x. CUDA 13+ can use the family-specific SM12x
 # arch; CUDA 12.x builds the arch-specific SM120/SM121 variants.
@@ -148,7 +162,8 @@ if(DEEPGEMM_ARCHS)
     COMPONENT _deep_gemm_C
     FILES_MATCHING
       PATTERN "_C.py"
-      PATTERN "_C_extension*.so")
+      PATTERN "_C_extension*.so"
+      PATTERN "_C_extension*.pyd")
 
   #
   # Vendor DeepGEMM Python package files

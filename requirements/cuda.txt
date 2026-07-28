@@ -4,14 +4,23 @@
 numba == 0.65.0 # Required for N-gram speculative decoding
 
 # Dependencies for NVIDIA GPUs
-torch==2.14.0
-torchaudio==2.11.1
+torch==2.14.0; platform_system != "Windows"
+torch @ https://pypi.nvidia.com/nvtorch_oot_nightly/torch/torch-2.16.0.dev20261130%2Bcu135-cp313-cp313-win_arm64.whl#sha256=215c0642acf7aff379557f36dda1a1c52ae1e71fd3f10f7f60e08bb888aa030b ; platform_system == "Windows" and (platform_machine == "ARM64" or platform_machine == "arm64")
+torch @ https://download.pytorch.org/whl/test/cu135/torch-2.16.0%2Bcu135-cp313-cp313-win_amd64.whl#sha256=afecb86a1f08d0ea5f834f9d4659aab20762759f921b258fcc83df56ef81314f ; platform_system == "Windows" and (platform_machine == "AMD64" or platform_machine == "x86_64")
+torchaudio==2.11.1; platform_system != "Windows"
+torchaudio @ https://pypi.nvidia.com/nvtorch_oot_nightly/torchaudio/torchaudio-2.11.0.dev20261130%2Bcu135-py3-none-win_arm64.whl#sha256=3c65e78a3d2aa239e334debe318434e53da7feb3a511e381120d7e90401878fc ; platform_system == "Windows" and (platform_machine == "ARM64" or platform_machine == "arm64")
+torchaudio @ https://download-r2.pytorch.org/whl/nightly/cu135/torchaudio-2.11.0.dev20261216%2Bcu135-py3-none-win_amd64.whl ; platform_system == "Windows" and (platform_machine == "AMD64" or platform_machine == "x86_64")
 # These must be updated alongside torch
-torchvision==0.29.2 # Required for phi3v processor. See https://github.com/pytorch/vision?tab=readme-ov-file#installation for corresponding version
-torchcodec >= 0.16
+torchvision==0.29.2; platform_system != "Windows" # Required for phi3v processor. See https://github.com/pytorch/vision?tab=readme-ov-file#installation for corresponding version
+torchvision @ https://pypi.nvidia.com/nvtorch_oot_nightly/torchvision/torchvision-0.30.0.dev20261130%2Bcu135-py3-none-win_arm64.whl#sha256=d2c80fed3b7458e466f7080db48b1a00955929a71a3b3683c5f1d97c6adfe3f0 ; platform_system == "Windows" and (platform_machine == "ARM64" or platform_machine == "arm64")
+torchvision @ https://download-r2.pytorch.org/whl/nightly/cu135/torchvision-0.30.0.dev20261216%2Bcu135-py3-none-win_amd64.whl ; platform_system == "Windows" and (platform_machine == "AMD64" or platform_machine == "x86_64")
+torchcodec >= 0.16; platform_system != "Windows"
+torchcodec @ https://pypi.nvidia.com/nvtorch_oot_nightly/torchcodec/torchcodec-1.1.0.dev20261216%2Bcu135-py3-none-win_arm64.whl#sha256=6d0df365484ede679e3c9c4a011ad8a848ff9bf36203f54e0a2eda0af623947d ; platform_system == "Windows" and (platform_machine == "ARM64" or platform_machine == "arm64")
+torchcodec @ https://download-r2.pytorch.org/whl/nightly/cu135/torchcodec-1.1.0.dev20261216%2Bcu135-py3-none-win_amd64.whl ; platform_system == "Windows" and (platform_machine == "AMD64" or platform_machine == "x86_64")
 PyNvVideoCodec>=3.0.0
-flashinfer-python==0.7.6.post1
-apache-tvm-ffi==0.1.11
+flashinfer-python==0.7.6.post1; platform_system != "Windows"
+flashinfer-python==0.7.7; platform_system == "Windows"
+apache-tvm-ffi==0.1.11; platform_system != "Windows" or (platform_machine != "ARM64" and platform_machine != "arm64")
 tilelang==0.1.12
 # >=1.31.0 keeps execution plans alive for the CUDA graphs recorded from them
 # (NVIDIA/cudnn-frontend#1195); older versions can replay an unloaded kernel.
@@ -23,8 +32,10 @@ fastsafetensors >= 0.3.3
 instanttensor >= 0.2.2
 
 # QuACK and Cutlass DSL for FA4 (cute-DSL implementation)
-nvidia-cutlass-dsl[cu13]==4.8.0
-quack-kernels==0.6.5  # Required by MSA
+nvidia-cutlass-dsl[cu13]==4.8.0; platform_system != "Windows"
+nvidia-cutlass-dsl[cu13]==4.9.0; platform_system == "Windows"
+quack-kernels==0.6.5; platform_system != "Windows" # Required by MSA
+quack-kernels-windows==0.6.5; platform_system == "Windows"
 
 # Tokenspeed_MLA for faster mla with spec decode
 tokenspeed-mla==2.0.3; platform_system == "Linux"

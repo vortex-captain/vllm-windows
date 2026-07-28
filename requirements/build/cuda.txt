@@ -5,7 +5,9 @@ packaging>=24.2
 setuptools>=78.1.1,<81.0.0
 setuptools-scm>=8
 setuptools-rust>=1.9.0
-torch==2.14.0
+torch==2.14.0; platform_system != "Windows"
+torch @ https://pypi.nvidia.com/nvtorch_oot_nightly/torch/torch-2.16.0.dev20261130%2Bcu135-cp313-cp313-win_arm64.whl#sha256=215c0642acf7aff379557f36dda1a1c52ae1e71fd3f10f7f60e08bb888aa030b ; platform_system == "Windows" and (platform_machine == "ARM64" or platform_machine == "arm64")
+torch @ https://download.pytorch.org/whl/test/cu135/torch-2.16.0%2Bcu135-cp313-cp313-win_amd64.whl#sha256=afecb86a1f08d0ea5f834f9d4659aab20762759f921b258fcc83df56ef81314f ; platform_system == "Windows" and (platform_machine == "AMD64" or platform_machine == "x86_64")
 wheel
 jinja2>=3.1.6
 regex

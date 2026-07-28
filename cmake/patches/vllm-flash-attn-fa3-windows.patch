@@ -1,0 +1,31 @@
+diff --git a/hopper/flash_api.cpp b/hopper/flash_api.cpp
+--- a/hopper/flash_api.cpp
++++ b/hopper/flash_api.cpp
+@@ -301,7 +301,5 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+     STD_TORCH_CHECK(params.num_splits >= 1);
+-    ARCH_SWITCH(params.arch, Arch, [&] {
+-        SPLIT_SWITCH(params.num_splits > 1, Split, [&] {
+-            PAGEDKV_SWITCH(params.page_table && !params.pagedkv_tma, PagedKVNonTMA, [&] {
+-                PACKGQA_SWITCH(params.pack_gqa, PackGQA_, [&] {
++    // MSVC requires preprocessor directives outside dispatch macro arguments.
++    auto launch = [&]<int Arch, bool Split, bool PagedKVNonTMA, bool PackGQA_, bool Has_softcap>() {
+                     // Always enable PackGQA for Sm8x or PagedKVNonTMA or Split to reduce compilation
+                     #ifdef FLASHATTENTION_PACKGQA_ONLY
+@@ -314,4 +312,3 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+                     #endif
+-                    SOFTCAP_SWITCH(params.softcap > 0.0, Has_softcap, [&] {
+                         if (!params.is_e4m3) {
+                             if (params.is_bf16) {
+@@ -427,5 +424,12 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+                             #endif
+                         }
++    };
++    ARCH_SWITCH(params.arch, Arch, [&] {
++        SPLIT_SWITCH(params.num_splits > 1, Split, [&] {
++            PAGEDKV_SWITCH(params.page_table && !params.pagedkv_tma, PagedKVNonTMA, [&] {
++                PACKGQA_SWITCH(params.pack_gqa, PackGQA_, [&] {
++                    SOFTCAP_SWITCH(params.softcap > 0.0, Has_softcap, [&] {
++                        launch.operator()<Arch, Split, PagedKVNonTMA, PackGQA_, Has_softcap>();
+                     });
+                 });
+             });

@@ -80,6 +80,10 @@ extern "C" {
 
 #include <sys/types.h>
 
+#if defined(_WIN32) && !defined(ssize_t)
+  #define ssize_t ptrdiff_t
+#endif
+
 char error_msg[10240];  // 10KB buffer to store error messages
 CUresult no_error = CUresult(0);
 CUresult error_code = no_error;  // store error code

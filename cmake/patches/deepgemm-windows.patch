@@ -1,0 +1,490 @@
+diff --git a/MANIFEST.in b/MANIFEST.in
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fbc6d7eb3bf8a0eb4eb4b4879303db04cd4aa13
+--- /dev/null
++++ b/MANIFEST.in
+@@ -0,0 +1 @@
++recursive-include scripts *.py *.patch
+diff --git a/README.md b/README.md
+index 9aa21fcc4306d03baee37b06801b8fb9b9274c0d..e5485dbc87a693095c083463e1b8dcd3beb5701d 100644
+--- a/README.md
++++ b/README.md
+@@ -58,6 +58,18 @@ cat install.sh
+ 
+ Then, import `deep_gemm` in your Python project, and enjoy!
+ 
++For native Windows builds, `setup.py` initializes the CUTLASS and DeepJIT submodules
++in a Git checkout, then applies the CUTLASS host-header patch before compiling
++the extension. Repeated builds detect an already-applied patch; incompatible
++patch context fails the build. Build systems that bypass `setup.py` should run
++`.venv\Scripts\python.exe scripts\apply_cutlass_patch.py third-party\cutlass`
++after populating CUTLASS. The patch changes only the local submodule worktree,
++not its pinned commit.
++
++Windows CUDA does not support locality-domain allocation. Availability queries
++return false, allowing MegaMoE to use its existing non-localized SM mapping.
++Explicit localized allocation requests fail instead of returning ordinary memory.
++
+ ## Interfaces
+ 
+ #### Notices
+diff --git a/csrc/jit_kernels/heuristics/sm100.hpp b/csrc/jit_kernels/heuristics/sm100.hpp
+index ffd600307db108a7b8e59e3c61415281e1474139..e3d0502cb3e174109cbddf491913dd3d774d3123 100644
+--- a/csrc/jit_kernels/heuristics/sm100.hpp
++++ b/csrc/jit_kernels/heuristics/sm100.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <numeric>
+ #include <cute/arch/mma_sm100_desc.hpp>
+ // Reuse some types in the JIT modules
+ #include <deep_gemm/common/types.cuh>
+diff --git a/csrc/jit_kernels/heuristics/sm90.hpp b/csrc/jit_kernels/heuristics/sm90.hpp
+index 3f62094a93ede26ba322bb5992109922954e82f2..ad35a037cbe240f59a2ed0629784272ee935096b 100644
+--- a/csrc/jit_kernels/heuristics/sm90.hpp
++++ b/csrc/jit_kernels/heuristics/sm90.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <numeric>
+ #include <cute/arch/mma_sm100_desc.hpp>
+ // Reuse some types in the JIT modules
+ #include <deep_gemm/common/types.cuh>
+diff --git a/csrc/runtime/jit.hpp b/csrc/runtime/jit.hpp
+index 0702e28b3997d9bcc301219db300f00d2afd43a0..cfd08a57761c76557a47e2e72df851674a0a80fe 100644
+--- a/csrc/runtime/jit.hpp
++++ b/csrc/runtime/jit.hpp
+@@ -35,8 +35,14 @@ inline void init_jit(const std::string& library_root_path) {
+ 
+         runtime->default_compiler_options.nvcc_flags->
+             emplace_back("--diag-suppress=39,161,174,177,186,940");
++#if defined(_WIN32)
++        // Keep deprecation suppression in MSVC syntax
++        runtime->default_compiler_options.nvcc_flags->
++            emplace_back("--compiler-options=/wd4996");
++#else
+         runtime->default_compiler_options.nvcc_flags->
+             emplace_back("--compiler-options=-Wno-deprecated-declarations,-Wno-abi");
++#endif
+         return runtime;
+     });
+ }
+diff --git a/csrc/runtime/mlopart.hpp b/csrc/runtime/mlopart.hpp
+index eed54ff6a9d98856136aa5336230690ab36f1053..6ce281e0397b74fd27c7ac136803cba22dc80770 100644
+--- a/csrc/runtime/mlopart.hpp
++++ b/csrc/runtime/mlopart.hpp
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
++#if !defined(_WIN32)
+ #include <unistd.h>
++#endif
+ 
+ #include <initializer_list>
+ #include <string>
+@@ -98,14 +100,24 @@ static PyObject* get_device_uuid() {
+ }
+ 
+ static bool is_available() {
++#if defined(_WIN32)
++    // Windows CUDA does not support localization and reports one locality domain.
++    // CUDA Programming Guide 4.7.5.3, "Compatibility Notes":
++    // https://docs.nvidia.com/cuda/cuda-programming-guide/
++    return false;
++#else
+     const GILGuard gil;
+     const auto result = call("is_available", {get_device_uuid()});
+     const auto available = PyObject_IsTrue(result.get());
+     check_python_error();
+     return available == 1;
++#endif
+ }
+ 
+ static CUmemGenericAllocationHandle create_memory(const size_t& num_bytes, const int& domain_idx) {
++#if defined(_WIN32)
++    DG_HOST_UNREACHABLE("Locality allocation is unavailable in Windows CUDA");
++#else
+     int fd;
+     {
+         const GILGuard gil;
+@@ -118,6 +130,7 @@ static CUmemGenericAllocationHandle create_memory(const size_t& num_bytes, const
+         &handle, reinterpret_cast<void*>(static_cast<intptr_t>(fd)), CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+     close(fd);
+     return handle;
++#endif
+ }
+ 
+ static void release() {
+diff --git a/deep_gemm/_C.py b/deep_gemm/_C.py
+index bd298e966209f9c6430523d1785b9c1f31dc90c0..6699dc6aab0e8b44881ab304385214727fc2e1b3 100644
+--- a/deep_gemm/_C.py
++++ b/deep_gemm/_C.py
+@@ -31,11 +31,12 @@ def _unpack_epilogue(value):
+ 
+ 
+ def _load_extension():
+-    so_files = list(Path(__file__).parent.glob('_C_extension*.so'))
+-    assert len(so_files) == 1, (
+-        f'Expected one _C_extension*.so file, found {len(so_files)}: {so_files}'
++    suffix = 'pyd' if sys.platform == 'win32' else 'so'
++    lib_files = list(Path(__file__).parent.glob(f'_C_extension*.{suffix}'))
++    assert len(lib_files) == 1, (
++        f'Expected one _C_extension*.{suffix} file, found {len(lib_files)}: {lib_files}'
+     )
+-    torch.ops.load_library(str(so_files[0]))
++    torch.ops.load_library(str(lib_files[0]))
+ 
+ 
+ _load_extension()
+diff --git a/deep_gemm/include/deep_gemm/common/exception.cuh b/deep_gemm/include/deep_gemm/common/exception.cuh
+index 78acf74755f9f1293b50198fbd74d96873354bc3..b7b7360f19b1b3528cb0328c74f4b6d870d2058d 100644
+--- a/deep_gemm/include/deep_gemm/common/exception.cuh
++++ b/deep_gemm/include/deep_gemm/common/exception.cuh
+@@ -6,18 +6,30 @@
+ #ifdef __CLION_IDE__
+ 
+ CUTLASS_HOST_DEVICE void host_device_printf(const char* format, ...) {
++#ifdef _MSC_VER
++    __debugbreak();
++#else
+     asm volatile("trap;");
++#endif
+ }
+ 
+ #define printf host_device_printf
+ #endif
+ 
++#if defined(__CUDA_ARCH__) || defined(__CUDACC_RTC__)
++#define DG_TRAP() __trap()
++#elif defined(_MSC_VER)
++#define DG_TRAP() __debugbreak()
++#else
++#define DG_TRAP() asm("trap;")
++#endif
++
+ #ifndef DG_DEVICE_ASSERT
+ #define DG_DEVICE_ASSERT(cond) \
+ do { \
+     if (not (cond)) { \
+         printf("Assertion failed: %s:%d, condition: %s\n", __FILE__, __LINE__, #cond); \
+-        asm("trap;"); \
++        DG_TRAP(); \
+     } \
+ } while (0)
+ #endif
+@@ -26,7 +38,7 @@ do { \
+ #define DG_TRAP_ONLY_DEVICE_ASSERT(cond) \
+ do { \
+     if (not (cond)) \
+-        asm("trap;"); \
++        DG_TRAP(); \
+ } while (0)
+ #endif
+ 
+diff --git a/deep_gemm/include/deep_gemm/common/math.cuh b/deep_gemm/include/deep_gemm/common/math.cuh
+index 8e7bd3c7417fbf2c61463373834b304ff3d82cc2..f3c9fe7bafca49a31ffc602f034fa0fc98cece31 100644
+--- a/deep_gemm/include/deep_gemm/common/math.cuh
++++ b/deep_gemm/include/deep_gemm/common/math.cuh
+@@ -66,7 +66,7 @@ CUTLASS_DEVICE float2 fma2(const float2& a, const float2& b, const float2& c) {
+ #endif
+ }
+ 
+-CUTLASS_HOST_DEVICE float fast_rcp(const float& x) {
++CUTLASS_DEVICE float fast_rcp(const float& x) {
+     float ret;
+     asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(ret) : "f"(x));
+     return ret;
+diff --git a/deep_gemm/include/deep_gemm/common/sm120_utils.cuh b/deep_gemm/include/deep_gemm/common/sm120_utils.cuh
+index ca58b6d72bab35a39453f1000959743008ded4ec..fff4331060150b2ffbb0226bd0ab8b459272489a 100644
+--- a/deep_gemm/include/deep_gemm/common/sm120_utils.cuh
++++ b/deep_gemm/include/deep_gemm/common/sm120_utils.cuh
+@@ -49,7 +49,8 @@ namespace deep_gemm::sm120 {
+ // then only XOR + ADD per ldmatrix call (saves 2 instrs per K-step).
+ 
+ template <int swizzle_bytes>
+-using CuTeSwizzle = cute::Swizzle<__builtin_ctz(swizzle_bytes) - 4, 4, 3>;
++using CuTeSwizzle = cute::Swizzle<
++    cute::countr_zero(static_cast<uint32_t>(swizzle_bytes)) - 4, 4, 3>;
+ 
+ template <int swizzle_bytes>
+ struct SwizzleContext {
+diff --git a/deep_gemm/include/deep_gemm/impls/sm120_bf16_gemm.cuh b/deep_gemm/include/deep_gemm/impls/sm120_bf16_gemm.cuh
+index f496ca32b414d1601c980c43c4e820c5df98e2cc..439f9d5a1b3b28e412f17db8acc8cb78586dae6b 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm120_bf16_gemm.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm120_bf16_gemm.cuh
+@@ -97,7 +97,7 @@ sm120_bf16_gemm_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
+     static constexpr uint32_t SMEM_D = kUseTMAStoreEpilogue
+         ? static_cast<uint32_t>((BLOCK_N * sizeof(cd_dtype_t) / kSwizzleCDMode) * kSwizzleCDMode * BLOCK_M)
+         : 0u;
+-    static constexpr uint32_t kSwizzleCDShift = kSwizzleCDMode > 0 ? (7 - __builtin_ctz(kSwizzleCDMode)) : 0;
++    static constexpr uint32_t kSwizzleCDShift = kSwizzleCDMode > 0 ? (7 - cute::countr_zero(kSwizzleCDMode)) : 0;
+     static constexpr uint32_t kSwizzleCDMask = kSwizzleCDMode > 0 ? (kSwizzleCDMode / 16 - 1) : 0;
+     static constexpr uint32_t kTMAStoreInnerDim = kSwizzleCDMode / sizeof(cd_dtype_t);
+     static constexpr uint32_t kNumTMAStores = kUseTMAStoreEpilogue
+diff --git a/deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh b/deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh
+index 690a83a69f04e28a37fd182062cd0a2b8a4e898d..3391af97d76b4306f4cb68df27160b28c7c60408 100644
+--- a/deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh
++++ b/deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh
+@@ -112,7 +112,7 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
+     static constexpr uint32_t SMEM_D = kUseTMAStoreEpilogue
+         ? static_cast<uint32_t>((BLOCK_N * sizeof(cd_dtype_t) / kSwizzleCDMode) * kSwizzleCDMode * kEpiSubM)
+         : 0u;
+-    static constexpr uint32_t kSwizzleCDShift = kSwizzleCDMode > 0 ? (7 - __builtin_ctz(kSwizzleCDMode)) : 0;
++    static constexpr uint32_t kSwizzleCDShift = kSwizzleCDMode > 0 ? (7 - cute::countr_zero(kSwizzleCDMode)) : 0;
+     static constexpr uint32_t kSwizzleCDMask = kSwizzleCDMode > 0 ? (kSwizzleCDMode / 16 - 1) : 0;
+     static constexpr uint32_t kTMAStoreInnerDim = kSwizzleCDMode / sizeof(cd_dtype_t);
+     static constexpr uint32_t kNumTMAStores = kUseTMAStoreEpilogue
+@@ -567,9 +567,9 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
+                                     sm120::load_b_fragment_x2(b_tile[buf][nt], smem_b[stage], b_ctx[nt], lane_idx, ks, kLdmK);
+                             }
+                         } else {
+-                            static constexpr uint32_t kBSwizzleB = kSwizzleBMode > 0 ? (__builtin_ctz(kSwizzleBMode) - 4) : 0;
++                            static constexpr uint32_t kBSwizzleB = kSwizzleBMode > 0 ? (cute::countr_zero(kSwizzleBMode) - 4) : 0;
+                             static constexpr uint32_t kBSwizzleMask = kSwizzleBMode > 0 ? ((1u << kBSwizzleB) - 1) : 0;
+-                            static constexpr uint32_t kBSwizzleRowShift = kSwizzleBMode > 0 ? (7 - __builtin_ctz(BLOCK_N)) : 0;
++                            static constexpr uint32_t kBSwizzleRowShift = kSwizzleBMode > 0 ? (7 - cute::countr_zero(BLOCK_N)) : 0;
+                             #pragma unroll
+                             for (uint32_t nt = 0; nt < kNTilesPerWarp; ++nt) {
+                                 const uint32_t n_col = (n_tile_base + nt) * MMA_N + group_id;
+@@ -881,9 +881,9 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
+                                     sm120::load_b_fragment_x2(b_tile[buf][nt], smem_b[stage], b_ctx[nt], lane_idx, ks, kLdmK);
+                             }
+                         } else {
+-                            static constexpr uint32_t kBSwizzleB = kSwizzleBMode > 0 ? (__builtin_ctz(kSwizzleBMode) - 4) : 0;
++                            static constexpr uint32_t kBSwizzleB = kSwizzleBMode > 0 ? (cute::countr_zero(kSwizzleBMode) - 4) : 0;
+                             static constexpr uint32_t kBSwizzleMask = kSwizzleBMode > 0 ? ((1u << kBSwizzleB) - 1) : 0;
+-                            static constexpr uint32_t kBSwizzleRowShift = kSwizzleBMode > 0 ? (7 - __builtin_ctz(BLOCK_N)) : 0;
++                            static constexpr uint32_t kBSwizzleRowShift = kSwizzleBMode > 0 ? (7 - cute::countr_zero(BLOCK_N)) : 0;
+                             #pragma unroll
+                             for (uint32_t nt = 0; nt < kNTilesPerWarp; ++nt) {
+                                 const uint32_t n_col = (n_tile_base + nt) * MMA_N + group_id;
+@@ -1212,9 +1212,9 @@ sm120_fp8_fp4_gemm_1d1d_impl(cd_dtype_t* gmem_d, const cd_dtype_t* gmem_c,
+                                     sm120::load_b_fragment_x2(b_tile[buf][nt], smem_b[stage], b_ctx[nt], lane_idx, ks, kLdmK);
+                             }
+                         } else {
+-                            static constexpr uint32_t kBSwizzleB = kSwizzleBMode > 0 ? (__builtin_ctz(kSwizzleBMode) - 4) : 0;
++                            static constexpr uint32_t kBSwizzleB = kSwizzleBMode > 0 ? (cute::countr_zero(kSwizzleBMode) - 4) : 0;
+                             static constexpr uint32_t kBSwizzleMask = kSwizzleBMode > 0 ? ((1u << kBSwizzleB) - 1) : 0;
+-                            static constexpr uint32_t kBSwizzleRowShift = kSwizzleBMode > 0 ? (7 - __builtin_ctz(BLOCK_N)) : 0;
++                            static constexpr uint32_t kBSwizzleRowShift = kSwizzleBMode > 0 ? (7 - cute::countr_zero(BLOCK_N)) : 0;
+                             #pragma unroll
+                             for (uint32_t nt = 0; nt < kNTilesPerWarp; ++nt) {
+                                 const uint32_t n_col = (n_tile_base + nt) * MMA_N + group_id;
+diff --git a/deep_gemm/include/deep_gemm/impls/smxx_layout.cuh b/deep_gemm/include/deep_gemm/impls/smxx_layout.cuh
+index 57b11f34ced940b6f68936d8cd362f761db1fe63..ff2481b01dc151ba69f54a4f23f17539e739a615 100644
+--- a/deep_gemm/include/deep_gemm/impls/smxx_layout.cuh
++++ b/deep_gemm/include/deep_gemm/impls/smxx_layout.cuh
+@@ -77,7 +77,7 @@ template <uint32_t kNumThreads, uint32_t BLOCK_MN, uint32_t SF_K, uint32_t BLOCK
+           uint32_t kNumPsumGroups = 1, bool kUsePsumLayout = false>
+ CUTLASS_GLOBAL void transpose_and_pack_fp32_into_ue8m0(float* sf, uint32_t* out, const uint32_t mn,
+                                                        const uint32_t* grouped_layout, const uint32_t m_alignment) {
+-    extern __shared__ uint32_t smem_buffer[];
++    extern __shared__ uint32_t packed_smem_buffer[];
+ 
+     // Shapes and strides
+     constexpr auto kNumPackedSFK = math::constexpr_ceil_div(SF_K, 4u);
+@@ -99,9 +99,9 @@ CUTLASS_GLOBAL void transpose_and_pack_fp32_into_ue8m0(float* sf, uint32_t* out,
+     cudaGridDependencySynchronize();
+ 
+     constexpr auto kNumPsumLayoutElems = kUsePsumLayout ? math::constexpr_align(kNumPsumGroups * 2, 4u) : 0;
+-    const auto group_mn_start = smem_buffer;
+-    const auto group_mn_end = smem_buffer + kNumPsumGroups;
+-    const auto sf_smem_buffer = smem_buffer + kNumPsumLayoutElems;
++    const auto group_mn_start = packed_smem_buffer;
++    const auto group_mn_end = packed_smem_buffer + kNumPsumGroups;
++    const auto sf_smem_buffer = packed_smem_buffer + kNumPsumLayoutElems;
+ 
+     // Precompute PSUM valid MN ranges into smem before the SF block.
+     if constexpr (kUsePsumLayout) {
+diff --git a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+index 61be9b651a15bc93d22b086dfc4429685b773798..1cfe6e87e47b2e136bdee8e921919dd7f6ebf8db 100644
+--- a/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
++++ b/deep_gemm/include/deep_gemm/ptx/ld_st.cuh
+@@ -206,10 +206,12 @@ CUTLASS_DEVICE void st_shared(const void* ptr, uint32_t x, uint32_t y) {
+ CUTLASS_DEVICE void st_shared(const void* ptr, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+     asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" :: "l"(__cvta_generic_to_shared(ptr)), "r"(x), "r"(y), "r"(z), "r"(w));
+ }
++#ifndef _WIN32
+ 
+ CUTLASS_DEVICE void st_shared(const __int128_t* ptr, __int128_t val) {
+     asm volatile("st.shared.b128 [%0], %1;" :: "l"(__cvta_generic_to_shared(ptr)), "q"(val));
+ }
++#endif
+ 
+ template <uint32_t kNumL2PrefetchBytes>
+ CUTLASS_DEVICE void cp_async_cg(const uint4* global_ptr, uint4* shared_ptr) {
+diff --git a/deep_gemm/utils/mlopart.py b/deep_gemm/utils/mlopart.py
+index 8cc99535e410028c8ead84ff1d68d0b99f3e6b4a..626828aedc928c8e1074e4d54f7f938f2f2bfb9c 100644
+--- a/deep_gemm/utils/mlopart.py
++++ b/deep_gemm/utils/mlopart.py
+@@ -26,6 +26,8 @@ class MLOPart:
+     """
+ 
+     def __init__(self, device_uuid: bytes) -> None:
++        if sys.platform == 'win32':
++            raise RuntimeError('Locality allocation is unavailable in Windows CUDA')
+         self.device_uuid = device_uuid
+         self.sock, client_sock = socket.socketpair()
+         env = {k: v for k, v in os.environ.items() if k not in ('CUDA_VISIBLE_DEVICES', 'CUDA_MPS_PINNED_DEVICE_MEM_LIMIT')}
+@@ -61,6 +63,11 @@ def _get(device_uuid: bytes) -> MLOPart:
+ 
+ 
+ def is_available(device_uuid: bytes) -> bool:
++    # Windows CUDA does not support localization and reports one locality domain.
++    # CUDA Programming Guide 4.7.5.3, "Compatibility Notes":
++    # https://docs.nvidia.com/cuda/cuda-programming-guide/
++    if sys.platform == 'win32':
++        return False
+     return _get(device_uuid).available
+ 
+ 
+diff --git a/scripts/apply_cutlass_patch.py b/scripts/apply_cutlass_patch.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9e486c4516f5b22764fb76b9f22a1d4b8a85b85
+--- /dev/null
++++ b/scripts/apply_cutlass_patch.py
+@@ -0,0 +1,28 @@
++from pathlib import Path
++import subprocess
++import sys
++
++
++def apply_cutlass_patch(cutlass_dir: Path) -> None:
++    patch = Path(__file__).with_name('cutlass-windows-host.patch').resolve()
++    command = ['git', 'apply']
++    reverse = subprocess.run(
++        [*command, '--reverse', '--check', str(patch)],
++        cwd=cutlass_dir,
++        stdout=subprocess.DEVNULL,
++        stderr=subprocess.DEVNULL,
++    )
++    if reverse.returncode == 0:
++        print('CUTLASS Windows host patch is already applied', flush=True)
++        return
++
++    subprocess.run(
++        [*command, '--check', str(patch)], cwd=cutlass_dir, check=True)
++    subprocess.run([*command, str(patch)], cwd=cutlass_dir, check=True)
++    print('Applied CUTLASS Windows host patch', flush=True)
++
++
++if __name__ == '__main__':
++    if len(sys.argv) != 2:
++        raise SystemExit('Usage: apply_cutlass_patch.py <CUTLASS_SOURCE_DIR>')
++    apply_cutlass_patch(Path(sys.argv[1]).resolve())
+diff --git a/scripts/cutlass-windows-host.patch b/scripts/cutlass-windows-host.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a60a6f7372aff4f16a832a0b4ce1e0ecde6a57a
+--- /dev/null
++++ b/scripts/cutlass-windows-host.patch
+@@ -0,0 +1,25 @@
++diff --git a/include/cutlass/arch/barrier.h b/include/cutlass/arch/barrier.h
++index 2b0d4bb6..bec96e00 100644
++--- a/include/cutlass/arch/barrier.h
+++++ b/include/cutlass/arch/barrier.h
++@@ -34,5 +34,8 @@
++ 
++ #pragma once
++ 
+++#if !defined(_MSC_VER) || defined(__clang__) || defined(__CUDACC__) || \
+++    defined(__CUDACC_RTC__)
++ #include <cutlass/arch/memory_sm75.h>
+++#endif
++ #include <cute/arch/cluster_sm90.hpp>
++diff --git a/include/cutlass/cuda_host_adapter.hpp b/include/cutlass/cuda_host_adapter.hpp
++--- a/include/cutlass/cuda_host_adapter.hpp
+++++ b/include/cutlass/cuda_host_adapter.hpp
++@@ -404,7 +404,7 @@
++ public:
++ 
++   /// Fills a buffer in Global Memory with a byte sequence copied from host memory
++   template<class FillValueType>
++-  CUTLASS_HOST_DEVICE
+++  CUTLASS_HOST
++   Status memsetDevice(
++       void* destination,
+diff --git a/setup.py b/setup.py
+index b92b2bba827e8a674d769125271f688a088102cf..161402adc32d549c1a4698e7821fbe0094370de7 100644
+--- a/setup.py
++++ b/setup.py
+@@ -16,6 +16,7 @@ from packaging.version import parse
+ from pathlib import Path
+ from torch.utils.cpp_extension import CUDAExtension, CUDA_HOME
+ from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
++from scripts.apply_cutlass_patch import apply_cutlass_patch
+ from scripts.generate_pyi import generate_pyi_file
+ 
+ 
+@@ -24,12 +25,28 @@ DG_FORCE_BUILD = int(os.getenv('DG_FORCE_BUILD', '0')) == 1
+ DG_USE_LOCAL_VERSION = int(os.getenv('DG_USE_LOCAL_VERSION', '1')) == 1
+ 
+ # Compiler flags
+-cxx_flags = ['-std=c++20', '-O3', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
+-             '-DPy_LIMITED_API=0x030a0000',
+-             f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
+-             '-DDJ_DISABLE_GIL=1',
+-             '-DTORCH_TARGET_VERSION=0x020b000000000000',
+-             '-DUSE_CUDA']
++if sys.platform == 'win32':
++    cxx_flags = [
++        '/std:c++20',
++        '/O2',
++        '/bigobj',
++        '/permissive-',
++        '/utf-8',
++        '/DNOMINMAX',
++        '/DWIN32_LEAN_AND_MEAN',
++        '/Zc:preprocessor',
++        '/DPy_LIMITED_API=0x030a0000',
++        '/DDJ_DISABLE_GIL=1',
++        '/DTORCH_TARGET_VERSION=0x020b000000000000',
++        '/DUSE_CUDA',
++    ]
++else:
++    cxx_flags = ['-std=c++20', '-O3', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
++                 '-DPy_LIMITED_API=0x030a0000',
++                 f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
++                 '-DDJ_DISABLE_GIL=1',
++                 '-DTORCH_TARGET_VERSION=0x020b000000000000',
++                 '-DUSE_CUDA']
+ 
+ # Sources
+ current_dir = os.path.dirname(os.path.realpath(__file__))
+@@ -41,8 +58,19 @@ build_include_dirs = [
+     'third-party/deep_jit/include',
+     'third-party/cutlass/include',
+ ]
++if cuda_include_overlay := os.getenv('DG_CUDA_INCLUDE_OVERLAY'):
++    build_include_dirs.insert(0, cuda_include_overlay)
+ build_libraries = ['cudart']
+-build_library_dirs = [f'{CUDA_HOME}/lib64']
++if sys.platform == 'win32':
++    build_libraries += ['cublas', 'cublasLt']
++    cuda_library_arch = (
++        'arm64'
++        if platform.machine().lower() in ('arm64', 'aarch64')
++        else 'x64'
++    )
++    build_library_dirs = [f'{CUDA_HOME}/lib/{cuda_library_arch}']
++else:
++    build_library_dirs = [f'{CUDA_HOME}/lib64']
+ third_party_include_dirs = [
+     'third-party/cutlass/include/cute',
+     'third-party/cutlass/include/cutlass',
+@@ -100,6 +128,15 @@ def get_ext_modules():
+     if DG_SKIP_CUDA_BUILD:
+         return []
+ 
++    if sys.platform == 'win32':
++        if (Path(current_dir) / '.git').exists():
++            subprocess.check_call(
++                ['git', 'submodule', 'update', '--init',
++                 str(Path('third-party') / 'cutlass'),
++                 str(Path('third-party') / 'deep_jit')],
++                cwd=current_dir)
++        apply_cutlass_patch(Path(current_dir) / 'third-party' / 'cutlass')
++
+     return [CUDAExtension(name='deep_gemm._C_extension',
+                           sources=sources,
+                           include_dirs=build_include_dirs,

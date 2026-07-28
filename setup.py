@@ -99,9 +99,9 @@ def is_metadata_only_build() -> bool:
 if sys.platform.startswith("darwin") and VLLM_TARGET_DEVICE != "cpu":
     logger.warning("VLLM_TARGET_DEVICE automatically set to `cpu` due to macOS")
     VLLM_TARGET_DEVICE = "cpu"
-elif not (sys.platform.startswith("linux") or sys.platform.startswith("darwin")):
+elif not sys.platform.startswith(("linux", "darwin", "win32")):
     logger.warning(
-        "vLLM only supports Linux platform (including WSL) and MacOS."
+        "vLLM only supports Linux platform (including WSL), Windows and MacOS."
         "Building on %s, "
         "so vLLM may not be able to run correctly",
         sys.platform,
@@ -276,7 +276,10 @@ class cmake_build_ext(build_ext):
         if verbose:
             cmake_args += ["-DCMAKE_VERBOSE_MAKEFILE=ON"]
 
-        if is_sccache_available():
+        # Prefer ccache on Windows, but keep sccache as a fallback.
+        if is_sccache_available() and (
+            sys.platform != "win32" or not is_ccache_available()
+        ):
             cmake_args += [
                 "-DCMAKE_C_COMPILER_LAUNCHER=sccache",
                 "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache",
@@ -293,11 +296,11 @@ class cmake_build_ext(build_ext):
 
         # Pass the python executable to cmake so it can find an exact
         # match.
-        cmake_args += [f"-DVLLM_PYTHON_EXECUTABLE={sys.executable}"]
+        cmake_args += [f"-DVLLM_PYTHON_EXECUTABLE={Path(sys.executable).as_posix()}"]
 
         # Pass the python path to cmake so it can reuse the build dependencies
         # on subsequent calls to python.
-        cmake_args += ["-DVLLM_PYTHON_PATH={}".format(":".join(sys.path))]
+        cmake_args += ["-DVLLM_PYTHON_PATH={}".format(os.pathsep.join(sys.path))]
 
         # Override the base directory for FetchContent downloads to $ROOT/.deps
         # This allows sharing dependencies between profiles,
@@ -326,7 +329,40 @@ class cmake_build_ext(build_ext):
             build_tool = []
         # Make sure we use the nvcc from CUDA_HOME
         if _is_cuda() and CUDA_HOME is not None:
-            cmake_args += [f"-DCMAKE_CUDA_COMPILER={CUDA_HOME}/bin/nvcc"]
+            if sys.platform == "win32":
+                cuda_lib_arch = (
+                    "arm64" if sysconfig.get_platform() == "win-arm64" else "x64"
+                )
+                cuda_lib_dir = os.path.join(CUDA_HOME, "lib", cuda_lib_arch)
+                cuda_cmake_libraries = {
+                    "CUDART_LIBRARY": "cudart.lib",
+                    "CUDA_CUDART": "cudart.lib",
+                    "CUDA_CUDART_LIBRARY": "cudart.lib",
+                    "CUDA_CUDA_LIBRARY": "cuda.lib",
+                    "CUDA_DRIVER_LIBRARY": "cuda.lib",
+                    "CUDA_NVRTC_LIB": "nvrtc.lib",
+                    "CUDA_OpenCL_LIBRARY": "OpenCL.lib",
+                    "CUDA_cublasLt_LIBRARY": "cublasLt.lib",
+                    "CUDA_cublas_LIBRARY": "cublas.lib",
+                    "CUDA_cuda_driver_LIBRARY": "cuda.lib",
+                    "CUDA_cudart_LIBRARY": "cudart.lib",
+                    "CUDA_cudart_static_LIBRARY": "cudart_static.lib",
+                    "CUDA_cufftw_LIBRARY": "cufftw.lib",
+                    "CUDA_nvml_LIBRARY": "nvml.lib",
+                    "CUDA_nvrtc_LIBRARY": "nvrtc.lib",
+                    "NVRTC_LIBRARY": "nvrtc.lib",
+                    "_CUBLASLT_LIBRARY": "cublasLt.lib",
+                    "_CUBLAS_LIBRARY": "cublas.lib",
+                }
+                cmake_args.append(f"-Dnvtx3_dir={CUDA_HOME}\\include")
+                cmake_args.extend(
+                    f"-D{name}={os.path.join(cuda_lib_dir, filename)}"
+                    for name, filename in cuda_cmake_libraries.items()
+                )
+                nvcc = Path(CUDA_HOME) / "bin" / "nvcc.exe"
+                cmake_args += [f"-DCMAKE_CUDA_COMPILER={nvcc.as_posix()}"]
+            else:
+                cmake_args += [f"-DCMAKE_CUDA_COMPILER={CUDA_HOME}/bin/nvcc"]
         elif _is_hip() and ROCM_HOME is not None:
             cmake_args += [f"-DROCM_PATH={ROCM_HOME}"]
 

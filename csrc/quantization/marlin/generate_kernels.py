@@ -3,7 +3,6 @@
 import glob
 import itertools
 import os
-import subprocess
 import sys
 
 import jinja2
@@ -117,10 +116,11 @@ OUTPUT_DIR = sys.argv[2] if len(sys.argv) > 2 else os.path.dirname(__file__)
 
 def remove_old_kernels():
     for filename in glob.glob(OUTPUT_DIR + "/*kernel_*.cu"):
-        subprocess.call(["rm", "-f", filename])
+        os.remove(filename)
 
     filename = OUTPUT_DIR + "/kernel_selector.h"
-    subprocess.call(["rm", "-f", filename])
+    if os.path.exists(filename):
+        os.remove(filename)
 
 
 def generate_new_kernels():
@@ -213,11 +213,6 @@ def generate_new_kernels():
                 ]
                 conditions = " && ".join(conditions)
 
-                if kernel_selector_str == FILE_HEAD_COMMENT:
-                    kernel_selector_str += f"if ({conditions})\n  kernel = "
-                else:
-                    kernel_selector_str += f"else if ({conditions})\n  kernel = "
-
                 kernel_template2 = (
                     "Marlin<{{a_type_id}}, {{b_type_id}}, {{c_type_id}}, "
                     "{{s_type_id}}, {{threads}}, {{thread_m_blocks}}, "
@@ -226,16 +221,22 @@ def generate_new_kernels():
                     "{{is_zp_float}}>;"
                 )
 
-                kernel_selector_str += (
-                    jinja2.Template(kernel_template2).render(
-                        a_type_id=f"vllm::{a_type}.id()",
-                        b_type_id=f"vllm::{b_type}.id()",
-                        c_type_id=f"vllm::{c_type}.id()",
-                        s_type_id=f"vllm::{s_type}.id()",
-                        **config,
-                    )
-                    + "\n"
+                kernel_value = jinja2.Template(kernel_template2).render(
+                    a_type_id=f"vllm::{a_type}.id()",
+                    b_type_id=f"vllm::{b_type}.id()",
+                    c_type_id=f"vllm::{c_type}.id()",
+                    s_type_id=f"vllm::{s_type}.id()",
+                    **config,
                 )
+
+                if sys.platform == "win32":
+                    # Avoid MSVC C1061 from deeply nested else-if chains.
+                    kernel_selector_str += f"if ({conditions})\n  return {kernel_value}\n"
+                else:
+                    prefix = "if" if kernel_selector_str == FILE_HEAD_COMMENT else "else if"
+                    kernel_selector_str += (
+                        f"{prefix} ({conditions})\n  kernel = {kernel_value}\n"
+                    )
 
             file_content = FILE_HEAD + "\n\n"
             file_content += "\n\n".join(all_template_str_list) + "\n\n}\n"
