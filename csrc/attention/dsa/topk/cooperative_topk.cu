@@ -9,6 +9,12 @@
 #include "torch_utils.h"
 
 #ifndef USE_ROCM
+  #ifdef _WIN32
+    // Legacy Windows SAL defines __out, colliding with CUDA 13.4 CCCL.
+    #ifdef __out
+      #undef __out
+    #endif
+  #endif
   #include "cooperative_topk.cuh"
 namespace ct = vllm::cooperative;
 namespace hist4096 = vllm::topk_histogram_4096;
