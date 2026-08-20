@@ -752,7 +752,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Marlin is also built for 9.0, since Machete does not support all of its
     # group sizes and shapes.
-    cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" 7.5 8.0+PTX)
+    set(MARLIN_EXTRA_ARCHS)
+    if(WIN32)
+      set(MARLIN_EXTRA_ARCHS 13.0: 10.0f 12.0f)
+    endif()
+    cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" 7.5 8.0+PTX ${MARLIN_EXTRA_ARCHS})
     if(MARLIN_OTHER_ARCHS)
       # Sources are generated for preselected input type pairs and schedules.
       list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
@@ -765,7 +769,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       file(GLOB MARLIN_FP16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_float16.cu")
       optional_cuda_sources(marlin_fp16
-        ARCHS 8.0+PTX
+        ARCHS 8.0+PTX ${MARLIN_EXTRA_ARCHS}
         SRCS ${MARLIN_FP16_SRCS}
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
@@ -773,7 +777,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       file(GLOB MARLIN_BF16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
       optional_cuda_sources(marlin_bf16
-        ARCHS 8.0+PTX 9.0+PTX
+        ARCHS 8.0+PTX 9.0+PTX ${MARLIN_EXTRA_ARCHS}
         SRCS ${MARLIN_BF16_SRCS}
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
@@ -784,7 +788,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
       optional_cuda_sources(marlin
-        ARCHS 7.5 8.0+PTX
+        ARCHS 7.5 8.0+PTX ${MARLIN_EXTRA_ARCHS}
         SRCS
           "csrc/quantization/marlin/marlin.cu"
           "csrc/quantization/marlin/gptq_marlin_repack.cu"
@@ -1308,7 +1312,11 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     DEFINES VLLM_ENABLE_LUT_B_MOE=1
   )
 
-  cuda_archs_for_compiler(MARLIN_MOE_OTHER_ARCHS "${CUDA_ARCHS}" 7.5 8.0+PTX)
+  set(MARLIN_MOE_EXTRA_ARCHS)
+  if(WIN32)
+    set(MARLIN_MOE_EXTRA_ARCHS 13.0: 10.0f 12.0f)
+  endif()
+  cuda_archs_for_compiler(MARLIN_MOE_OTHER_ARCHS "${CUDA_ARCHS}" 7.5 8.0+PTX ${MARLIN_MOE_EXTRA_ARCHS})
   if(MARLIN_MOE_OTHER_ARCHS)
     # Sources are generated for preselected input type pairs and schedules.
     list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
@@ -1321,7 +1329,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     endif()
     file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
     optional_cuda_sources(marlin_moe
-      ARCHS 8.0+PTX
+      ARCHS 8.0+PTX ${MARLIN_MOE_EXTRA_ARCHS}
       SRCS ${MARLIN_MOE_SRCS}
       EXT VLLM_MOE_EXT
       COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
@@ -1334,7 +1342,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
       COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
     )
     optional_cuda_sources(marlin_moe_ops
-      ARCHS 7.5 8.0+PTX
+      ARCHS 7.5 8.0+PTX ${MARLIN_MOE_EXTRA_ARCHS}
       SRCS "csrc/moe/marlin_moe_wna16/ops.cu"
       EXT VLLM_MOE_EXT
       COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
