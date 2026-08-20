@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import mmap
 import os
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+if os.name != "nt":
+    import fcntl
 
 import torch
 
