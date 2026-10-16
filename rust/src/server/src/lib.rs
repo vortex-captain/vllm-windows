@@ -15,7 +15,7 @@ mod model_names;
 mod render;
 mod routes;
 mod runtime;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod serve_tests;
 mod server_info;
 mod state;
@@ -632,6 +632,7 @@ where
         // Expose the TCP peer to handlers, as `ConnectInfo` does for `axum::serve`.
         let peer = match addr {
             ListenerAddr::Tcp(addr) => Some(ConnectInfo(addr)),
+            #[cfg(unix)]
             ListenerAddr::Unix(_) => None,
         };
         let service =

@@ -303,13 +303,13 @@ impl<Metadata> SingleWriterShmObjectStorage<Metadata> {
 
     /// Set the reader count of the chunk at `address`, simulating reader
     /// reads from the Python engine workers, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn set_reader_count(&mut self, address: usize, count: i32) {
         self.ring_buffer.write_payload(address, 0, &count.to_le_bytes());
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 

@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod cli;
+#[cfg(windows)]
+mod winsock;
 
 use std::env;
 use std::ffi::OsStr;
@@ -70,16 +72,24 @@ fn shutdown_signal() -> CancellationToken {
             tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
         };
 
-        let sigterm = async {
+        #[cfg(unix)]
+        let terminate = async {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .expect("failed to install SIGTERM signal handler")
+                .recv()
+                .await;
+        };
+        #[cfg(windows)]
+        let terminate = async {
+            tokio::signal::windows::ctrl_break()
+                .expect("failed to install Ctrl-Break signal handler")
                 .recv()
                 .await;
         };
 
         tokio::select! {
             _ = ctrl_c => info!("received shutdown signal (Ctrl-C), shutting down..."),
-            _ = sigterm => info!("received shutdown signal (SIGTERM), shutting down..."),
+            _ = terminate => info!("received termination signal, shutting down..."),
         }
 
         shutdown.cancel();
@@ -92,12 +102,14 @@ fn shutdown_signal() -> CancellationToken {
 ///
 /// Not the hard limit: the managed engine and its workers inherit it, and
 /// Python runs them at this value unless the inherited soft limit is higher.
+#[cfg(unix)]
 const TARGET_NOFILE_SOFT_LIMIT: u64 = 65535;
 
 /// Raise the open-file soft limit (`RLIMIT_NOFILE`) to
 /// [`TARGET_NOFILE_SOFT_LIMIT`], within the hard limit, so high-concurrency
 /// serving does not hit `EMFILE` under a 1024 default. A higher soft limit is
 /// kept.
+#[cfg(unix)]
 fn raise_nofile_limit() {
     let prev_soft = match rlimit::Resource::NOFILE.get() {
         Ok((soft, _hard)) => soft,
@@ -134,12 +146,22 @@ fn main() -> ExitCode {
         Cli::parse()
     };
     vllm_tracing::init_tracing(process_label, cli.log_level(), cli.log_formatter());
+    #[cfg(unix)]
     if matches!(
         cli.command,
         Command::Frontend(_) | Command::Serve(_) | Command::Render(_)
     ) {
         raise_nofile_limit();
     }
+
+    #[cfg(windows)]
+    let _winsock = match winsock::Winsock::initialize() {
+        Ok(winsock) => winsock,
+        Err(error) => {
+            error!("failed to initialize Winsock: {}", error.as_report());
+            return ExitCode::FAILURE;
+        }
+    };
 
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();
@@ -290,7 +312,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             };
             let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
             engine.shutdown(remaining).await?;
-            info!("managed engine shut down gracefully");
+            info!("managed engine shut down");
             serve_result?;
 
             match shutdown_reason {

@@ -243,7 +243,28 @@ fn address_as_item(address: usize, monotonic_id: u32, signature: [u8; 32]) -> Mm
     ])
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{MmCacheConfig, MmKwargsItem, MmProcessorShmCache};
+
+    #[test]
+    fn shared_cache_creation_is_explicitly_rejected_on_windows() {
+        let result = MmProcessorShmCache::<(MmKwargsItem, ())>::create(MmCacheConfig {
+            shm_name: MmCacheConfig::unique_shm_name(),
+            data_buffer_size: 4096,
+            max_object_size: 1024,
+        });
+
+        assert!(matches!(
+            result,
+            Err(crate::Error::ShmStorage(
+                vllm_shm_object_storage::Error::ShmStorageCreate { message, .. }
+            )) if message.contains("only supported on Unix")
+        ));
+    }
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use vllm_engine_core_client::protocol::tensor::WireTensor;

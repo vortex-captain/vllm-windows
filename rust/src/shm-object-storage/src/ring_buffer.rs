@@ -7,11 +7,14 @@
 //! `vllm/distributed/device_communicators/shm_object_storage.py`.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs::File;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use memmap2::MmapMut;
+#[cfg(unix)]
 use rustix::fs::Mode;
+#[cfg(unix)]
 use rustix::shm;
 
 use crate::error::{Error, Result, bail_shm_storage_create};
@@ -52,6 +55,7 @@ pub struct NotEnoughSpace;
 pub struct SingleWriterShmRingBuffer {
     /// Unlinks the segment's name when the writer drops, unless
     /// [`Self::unlink_name`] already did.
+    #[cfg(unix)]
     unlink_guard: Option<ShmUnlinkGuard>,
     data_buffer_size: usize,
     map: MmapMut,
@@ -69,6 +73,7 @@ impl SingleWriterShmRingBuffer {
     ///
     /// Like Python's `shared_memory.SharedMemory(name, create=True)`, this
     /// uses `shm_open`, so Python readers attach by the same name.
+    #[cfg(unix)]
     pub fn create(data_buffer_size: usize, name: &str) -> Result<Self> {
         if data_buffer_size == 0 {
             bail_shm_storage_create!(name = name, "buffer size must be positive");
@@ -119,16 +124,27 @@ impl SingleWriterShmRingBuffer {
         Ok(buffer)
     }
 
+    /// Reject creation where POSIX named shared memory is unavailable.
+    #[cfg(not(unix))]
+    pub fn create(_data_buffer_size: usize, name: &str) -> Result<Self> {
+        bail_shm_storage_create!(
+            name = name,
+            "POSIX shared-memory object storage is only supported on Unix"
+        );
+    }
+
     /// Remove the segment's name while keeping this mapping.
     ///
     /// Call once every reader has opened the segment. From then on a crash of
     /// any process cannot leak it: the kernel frees the memory when the last
     /// mapping goes away. No process can open the segment by name afterwards.
     pub fn unlink_name(&mut self) {
+        #[cfg(unix)]
         self.unlink_guard.take();
     }
 
     /// Write the random handle-signing secret at the start of the segment.
+    #[cfg(unix)]
     fn init_auth_secret(&mut self) {
         let secret: [u8; AUTH_SECRET_BYTES] = rand::random();
         self.map[..AUTH_SECRET_BYTES].copy_from_slice(&secret);
@@ -344,15 +360,17 @@ impl SingleWriterShmRingBuffer {
 
 /// Unlinks the POSIX shm object it names on drop. Existing mappings stay
 /// valid; the memory is released once the last process unmaps it.
+#[cfg(unix)]
 struct ShmUnlinkGuard(String);
 
+#[cfg(unix)]
 impl Drop for ShmUnlinkGuard {
     fn drop(&mut self) {
         let _ = shm::unlink(&self.0);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 

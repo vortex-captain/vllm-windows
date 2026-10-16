@@ -1660,20 +1660,20 @@ impl clap::builder::TypedValueParser for RuntimeArgsJsonParser {
 #[derive(Educe, Clone, Args, PartialEq)]
 #[educe(Debug)]
 pub struct FrontendArgs {
-    /// Inherited listening socket file descriptor passed by the Python
+    /// Inherited listener descriptor or socket handle passed by the Python
     /// supervisor.
     #[arg(long)]
-    pub listen_fd: i32,
+    pub listen_fd: u64,
     /// Inherited gRPC listening socket file descriptor passed by the Python
     /// supervisor. When not set, no gRPC server is started.
     #[arg(long)]
-    pub grpc_listen_fd: Option<i32>,
-    /// Inherited frontend input ROUTER listener file descriptor.
+    pub grpc_listen_fd: Option<u64>,
+    /// Inherited frontend input ROUTER listener descriptor or socket handle.
     #[arg(long)]
-    pub input_listener_fd: i32,
-    /// Inherited frontend output PULL listener file descriptor.
+    pub input_listener_fd: u64,
+    /// Inherited frontend output PULL listener descriptor or socket handle.
     #[arg(long)]
-    pub output_listener_fd: i32,
+    pub output_listener_fd: u64,
     /// Optional Python-owned frontend-side DP coordinator socket address for
     /// external coordinator mode in the bootstrapped frontend path, i.e.,
     /// `stats_update_address`.

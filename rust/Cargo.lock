@@ -5729,6 +5729,7 @@ dependencies = [
  "itertools 0.14.0",
  "mimalloc",
  "native-tls",
+ "openssl",
  "reqwest 0.12.28",
  "rlimit",
  "serde",
@@ -5751,6 +5752,7 @@ dependencies = [
  "vllm-server",
  "vllm-text",
  "vllm-tracing",
+ "windows-sys 0.61.2",
  "zeromq",
 ]
 
@@ -5792,6 +5794,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vllm-metrics",
+ "windows-sys 0.61.2",
  "zeromq",
 ]
 
@@ -5834,6 +5837,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6004,6 +6008,7 @@ dependencies = [
  "vllm-text",
  "vllm-tokenizer",
  "vllm-tracing",
+ "windows-sys 0.61.2",
  "zeromq",
 ]
 
