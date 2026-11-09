@@ -85,7 +85,6 @@ with `--weight-cache-seed`; see `docs/features/preload.md`.
 
 import contextlib
 import copy
-import fcntl
 import gc
 import multiprocessing
 import os
@@ -94,6 +93,11 @@ import signal
 import socket
 import time
 from collections.abc import Callable, Iterable
+
+if os.name == "nt":
+    from vllm.utils import _windows_fcntl as fcntl
+else:
+    import fcntl
 
 import torch
 
