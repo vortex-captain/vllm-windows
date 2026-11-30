@@ -7,6 +7,7 @@ import ctypes
 import errno
 import mmap
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -66,6 +67,54 @@ def _cleanup_file(path: str) -> None:
     """Best-effort file removal for test teardown."""
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
+
+
+def _backing_name(engine_id):
+    if sys.platform == "win32":
+        return rf"Local\vllm_offload_{engine_id}"
+    return f"/dev/shm/vllm_offload_{engine_id}.mmap"
+
+
+def _native_api():
+    from vllm.v1.kv_offload.cpu.windows_mmap import _api
+
+    return _api()
+
+
+def _backing_exists(name):
+    if sys.platform != "win32":
+        return os.path.exists(name)
+    api = _native_api()
+    handle = api.OpenFileMappingW(4, False, name)
+    if handle:
+        assert api.CloseHandle(handle)
+        return True
+    if ctypes.get_last_error() != 2:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return False
+
+
+def _raw_buffer(mapping):
+    return memoryview(getattr(mapping, "buffer", mapping))
+
+
+def _windows_memory_info(address):
+    from ctypes import wintypes
+
+    class MemoryInfo(ctypes.Structure):
+        _fields_ = [
+            ("base", ctypes.c_void_p), ("allocation_base", ctypes.c_void_p),
+            ("allocation_protect", wintypes.DWORD), ("size", ctypes.c_size_t),
+            ("state", wintypes.DWORD), ("protect", wintypes.DWORD),
+            ("type", wintypes.DWORD),
+        ]
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).VirtualQuery
+    query.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+    query.restype = ctypes.c_size_t
+    info = MemoryInfo()
+    assert query(address, ctypes.byref(info), ctypes.sizeof(info))
+    return info
 
 
 def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
@@ -170,21 +219,40 @@ def _mp_race_construct_and_write(
     fill_value: int,
     done_queue,
     cleanup_queue,
+    barrier=None,
+    replicated: bool = False,
 ) -> None:
     """Race to construct a SharedOffloadRegion, write fill_value, then wait
-    for the parent's cleanup signal before tearing down.  The wait gives the
-    parent a window to read the raw mmap before the creator removes the file."""
+    for the parent's cleanup signal before tearing down."""
     try:
         region = SharedOffloadRegion(
             engine_id=engine_id,
             num_chunks=num_chunks,
-            rank=rank,
-            kv_bytes_per_chunk=num_workers * cpu_page_size,
+            rank=0 if replicated else rank,
+            kv_bytes_per_chunk=cpu_page_size
+            if replicated
+            else num_workers * cpu_page_size,
             cpu_page_size=cpu_page_size,
+            barrier=(lambda: barrier.wait(30)) if barrier is not None else None,
+            populate_shard=(rank, num_workers) if replicated else None,
         )
-        t = region.create_next_worker_view(cpu_page_size)
-        t[:, :] = fill_value
-        done_queue.put({"rank": rank, "error": None})
+        if replicated:
+            t = region.create_next_canonical_view(cpu_page_size)
+            t[:, rank] = fill_value
+        else:
+            t = region.create_next_worker_view(cpu_page_size)
+            t[:, :] = fill_value
+        if barrier is not None:
+            barrier.wait(30)
+        done_queue.put(
+            {
+                "rank": rank,
+                "error": None,
+                "contents": bytes(region.base_tensor.numpy())
+                if barrier is not None
+                else None,
+            }
+        )
         cleanup_queue.get()  # wait for parent's verification to finish
         del t  # release view before cleanup to avoid BufferError
         region.cleanup()
@@ -199,6 +267,7 @@ def _mp_barrier_construct_and_hold(
     barrier,
     fill_value: int,
     done_queue,
+    hold_event,
     replicated: bool = False,
 ) -> None:
     """Construct with a real cross-process barrier, write, then hold the
@@ -229,18 +298,29 @@ def _mp_barrier_construct_and_hold(
             t[:, :] = fill_value
         barrier.wait(30)
         # fd is only cleared by cleanup(), which this holder never calls.
-        assert region.fd is not None
+        if sys.platform != "win32":
+            assert region.fd is not None
+        if replicated:
+            shared_contents_match = bool((region.base_tensor == 1).all())
+        else:
+            rows = region.base_tensor.view(2, num_workers, PAGE_SIZE)
+            shared_contents_match = all(
+                bool((rows[:, worker] == worker + 1).all())
+                for worker in range(num_workers)
+            )
+            del rows
         done_queue.put(
             {
                 "rank": rank,
                 "error": None,
-                "inode": os.fstat(region.fd).st_ino,
-                "path_exists": os.path.exists(region.mmap_path),
+                "inode": os.fstat(region.fd).st_ino
+                if sys.platform != "win32" else None,
+                "path_exists": _backing_exists(region.mmap_path),
                 "populate_calls": populate_calls,
-                "contents_match": bool((t == (1 if replicated else fill_value)).all()),
+                "contents_match": shared_contents_match,
             }
         )
-        time.sleep(60)  # hold the mapping until killed
+        hold_event.wait()  # parent terminates the holder without cleanup()
     except Exception as e:
         done_queue.put({"rank": rank, "error": repr(e)})
 
@@ -360,7 +440,7 @@ def test_create_next_worker_view_write_visible_in_raw_mmap(iid):
         t = r.create_next_worker_view(PAGE_SIZE)
         t[2, :] = 42  # write to chunk row 2
 
-        raw = memoryview(r.mmap_obj)
+        raw = _raw_buffer(r.mmap_obj)
         # num_workers=1 → row_stride = PAGE_SIZE; chunk 2 starts at byte 2*PAGE_SIZE
         chunk = bytes(raw[2 * PAGE_SIZE : 3 * PAGE_SIZE])
         assert all(b == 42 for b in chunk)
@@ -376,7 +456,7 @@ def test_create_next_worker_view_multi_tensor_layout(iid):
         ta[:, :] = 1
         tb[:, :] = 2
 
-        raw = memoryview(r.mmap_obj)
+        raw = _raw_buffer(r.mmap_obj)
         for chunk in range(2):
             row_offset = chunk * 2 * PAGE_SIZE  # num_workers=1
             assert all(b == 1 for b in raw[row_offset : row_offset + PAGE_SIZE])
@@ -427,7 +507,7 @@ def test_create_next_worker_view_multiprocess_slots(iid):
         assert result["error"] is None, result["error"]
 
         assert region.mmap_obj is not None
-        raw = memoryview(region.mmap_obj)
+        raw = _raw_buffer(region.mmap_obj)
         for chunk in range(num_chunks):
             row_start = chunk * num_workers * PAGE_SIZE
             w0 = bytes(raw[row_start : row_start + PAGE_SIZE])
@@ -455,7 +535,7 @@ def test_create_next_worker_view_worker_isolation(iid):
         t0[:, :] = 11
         t1[:, :] = 22
 
-        raw = memoryview(regions[0].mmap_obj)
+        raw = _raw_buffer(regions[0].mmap_obj)
         for chunk in range(num_chunks):
             row_start = chunk * num_workers * PAGE_SIZE
             w0 = bytes(raw[row_start : row_start + PAGE_SIZE])
@@ -484,34 +564,35 @@ def test_joiner_flag_not_set(iid):
 
 
 def test_file_exists_after_construction(iid):
-    """The mmap file must be present on disk after __init__ completes."""
+    """The backing object must remain openable until peers have attached."""
     with _region(iid) as r:
-        assert os.path.exists(r.mmap_path)
+        assert _backing_exists(r.mmap_path)
 
 
 def test_file_has_correct_size(iid):
-    """The mmap file size on disk must equal total_size_bytes."""
+    """The full requested range must be mapped from the backing object."""
     with _region(iid, num_chunks=4) as r:
-        assert os.path.getsize(r.mmap_path) == 4 * PAGE_SIZE
+        if sys.platform == "win32":
+            address = r.base_tensor.data_ptr()
+            assert _windows_memory_info(address).size == 4 * PAGE_SIZE
+        else:
+            assert os.path.getsize(r.mmap_path) == 4 * PAGE_SIZE
 
 
 def test_madvise_success_selects_madvise_population(iid, monkeypatch):
-    """A successful probe must keep using MADV_POPULATE_WRITE — the fallback
-    helper must never be invoked on a kernel that accepts the advice.
-
-    Spies on both helpers so we can verify call counts: 1 probe call +
-    N populate calls, fallback 0 times.
-    """
+    """Use native advice on Linux and page touching on Windows, for own slots."""
     from vllm.v1.kv_offload.cpu import shared_offload_region as sor
 
     madvise_calls: list[tuple[int, int, int]] = []
     fallback_calls: list[tuple[int, int]] = []
+    fallback = sor._fallback_populate_write
 
     def _spy_madvise(mm, off, ln):
         madvise_calls.append((off, ln, id(mm)))
 
     def _spy_fallback(mm, off, ln):
         fallback_calls.append((off, ln))
+        fallback(mm, off, ln)
 
     monkeypatch.setattr(sor, "_madvise_populate_write", _spy_madvise)
     monkeypatch.setattr(sor, "_fallback_populate_write", _spy_fallback)
@@ -519,6 +600,13 @@ def test_madvise_success_selects_madvise_population(iid, monkeypatch):
     num_chunks = 3
     num_workers = 2
     with _region(iid, num_chunks=num_chunks, num_workers=num_workers, rank=1):
+        if sys.platform == "win32":
+            assert madvise_calls == []
+            assert fallback_calls == [
+                (PAGE_SIZE, PAGE_SIZE), (3 * PAGE_SIZE, PAGE_SIZE),
+                (5 * PAGE_SIZE, PAGE_SIZE),
+            ]
+            return
         # 1 probe (PAGESIZE) + N populate calls (one per chunk per worker column).
         expected_populate = num_chunks  # ranked path: one call per chunk
         mmap_id = madvise_calls[0][2]
@@ -546,20 +634,24 @@ def test_populate_shard_prefaults_only_its_share(iid, monkeypatch, shard, expect
     madvise_calls: list[tuple[int, int]] = []
 
     def populate(mm, off, ln):
-        assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+        assert not _backing_exists(_backing_name(iid))
         madvise_calls.append((off, ln))
 
-    monkeypatch.setattr(sor, "_madvise_populate_write", populate)
+    monkeypatch.setattr(
+        sor, "_fallback_populate_write" if sys.platform == "win32"
+        else "_madvise_populate_write", populate,
+    )
+    probe = [] if sys.platform == "win32" else [(0, PAGE_SIZE)]
 
     def check_population():
         if barrier.call_count == 2:
-            assert madvise_calls == [(0, PAGE_SIZE), *expected]
+            assert madvise_calls == [*probe, *expected]
 
     barrier = MagicMock(side_effect=check_population)
     with _region(
         iid, num_chunks=3, num_workers=2, populate_shard=shard, barrier=barrier
     ):
-        assert madvise_calls == [(0, PAGE_SIZE), *expected]
+        assert madvise_calls == [*probe, *expected]
         assert barrier.call_count == 2
 
 
@@ -647,7 +739,8 @@ def test_madvise_unexpected_oserror_propagates(iid, monkeypatch):
 
     monkeypatch.setattr(
         sor,
-        "_madvise_populate_write",
+        "_fallback_populate_write" if sys.platform == "win32"
+        else "_madvise_populate_write",
         lambda mm, off, ln: (_ for _ in ()).throw(
             OSError(errno.EIO, "simulated I/O failure")
         ),
@@ -681,7 +774,21 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
                 pytest.fail("Reservation mapping was absent from smaps")
         map_segments(region)
 
-    monkeypatch.setattr(SharedOffloadRegion, "_map_segments", check_reservation)
+    mapped_sizes = []
+    if sys.platform == "win32":
+        api = _native_api()
+        original_map = api.MapViewOfFile3
+
+        def check_windows_reservation(*args):
+            info = _windows_memory_info(args[2])
+            assert info.state == 0x2000  # MEM_RESERVE, not committed storage
+            assert info.size == args[4]
+            mapped_sizes.append(info.size)
+            return original_map(*args)
+
+        monkeypatch.setattr(api, "MapViewOfFile3", check_windows_reservation)
+    else:
+        monkeypatch.setattr(SharedOffloadRegion, "_map_segments", check_reservation)
     regions = [
         SharedOffloadRegion(
             engine_id=iid,
@@ -695,6 +802,8 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
     ]
     segments = regions[0]._segments
     try:
+        if sys.platform == "win32":
+            assert mapped_sizes == [4 * PAGE_SIZE, 4 * PAGE_SIZE, 2 * PAGE_SIZE] * 2
         assert [length // PAGE_SIZE for _, _, length in segments] == [4, 4, 2]
         for rank, region in enumerate(regions):
             ranges = list(region.iter_worker_slot_ranges())
@@ -710,7 +819,7 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
     finally:
         for region in regions:
             region.cleanup()
-    assert not any(os.path.exists(path) for path, _, _ in segments)
+    assert not any(_backing_exists(path) for path, _, _ in segments)
 
 
 @pytest.mark.parametrize("num_segments", [1, 3])
@@ -754,7 +863,7 @@ def test_single_chunk_segments_preserve_shared_canonical_views(
     finally:
         for region in regions:
             region.cleanup()
-    assert not any(os.path.exists(path) for path in paths)
+    assert not any(_backing_exists(path) for path in paths)
 
 
 # ---------------------------------------------------------------------------
@@ -798,14 +907,15 @@ def test_multi_worker_race_shared_memory_visible(iid):
         writer_mmap[0:1] = b"\xab"
         for r in regions[1:]:
             assert r.mmap_obj is not None
-            assert memoryview(r.mmap_obj)[0:1] == b"\xab"
+            assert _raw_buffer(r.mmap_obj)[0:1] == b"\xab"
     finally:
         for r in regions:
             r.cleanup()
         _cleanup_file(regions[0].mmap_path)
 
 
-def test_multiprocess_race_construct_and_write(iid):
+@pytest.mark.parametrize("replicated", [False, True])
+def test_multiprocess_race_construct_and_write(iid, replicated):
     """N processes race to construct the same SharedOffloadRegion, each writes
     fill_value = rank+1 into their slot; parent verifies interleaved layout."""
     num_workers = 4
@@ -814,6 +924,7 @@ def test_multiprocess_race_construct_and_write(iid):
     ctx = get_mp_context()
     done_queue = ctx.Queue()
     cleanup_queue = ctx.Queue()
+    barrier = ctx.Barrier(num_workers)
 
     procs = [
         ctx.Process(
@@ -827,6 +938,8 @@ def test_multiprocess_race_construct_and_write(iid):
                 rank + 1,
                 done_queue,
                 cleanup_queue,
+                barrier,
+                replicated,
             ),
         )
         for rank in range(num_workers)
@@ -834,34 +947,41 @@ def test_multiprocess_race_construct_and_write(iid):
     for p in procs:
         p.start()
 
-    results = {}
-    for _ in range(num_workers):
-        r = done_queue.get(timeout=30)
-        results[r["rank"]] = r
+    try:
+        results = {}
+        for _ in range(num_workers):
+            r = done_queue.get(timeout=30)
+            results[r["rank"]] = r
 
-    for rank, r in results.items():
-        assert r["error"] is None, f"rank {rank}: {r['error']}"
+        for rank, r in results.items():
+            assert r["error"] is None, f"rank {rank}: {r['error']}"
 
-    # Read the raw file while all workers still hold it open.
-    mmap_path = f"/dev/shm/vllm_offload_{iid}.mmap"
-    with open(mmap_path, "rb") as f:
-        raw = f.read()
+        raw = results[0]["contents"]
+        assert all(r["contents"] == raw for r in results.values())
 
-    for chunk in range(num_chunks):
-        for w in range(num_workers):
-            slot_start = (chunk * num_workers + w) * PAGE_SIZE
-            slot = raw[slot_start : slot_start + PAGE_SIZE]
-            expected = w + 1  # fill_value = rank + 1
-            assert all(b == expected for b in slot), (
-                f"chunk {chunk}, worker {w}: expected {expected} but got wrong bytes"
-            )
-
-    # Unblock all workers to clean up.
-    for _ in range(num_workers):
-        cleanup_queue.put(True)
-    for p in procs:
-        p.join(timeout=10)
-        assert p.exitcode == 0
+        for chunk in range(num_chunks):
+            if replicated:
+                start = chunk * PAGE_SIZE
+                assert raw[start : start + num_workers] == bytes(
+                    range(1, num_workers + 1)
+                )
+                assert not any(raw[start + num_workers : start + PAGE_SIZE])
+            else:
+                for w in range(num_workers):
+                    slot_start = (chunk * num_workers + w) * PAGE_SIZE
+                    slot = raw[slot_start : slot_start + PAGE_SIZE]
+                    assert slot == bytes([w + 1]) * PAGE_SIZE
+    finally:
+        for _ in range(num_workers):
+            cleanup_queue.put(True)
+        for p in procs:
+            p.join(timeout=10)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=10)
+        done_queue.close()
+        cleanup_queue.close()
+    assert all(p.exitcode == 0 for p in procs)
 
 
 # ---------------------------------------------------------------------------
@@ -876,15 +996,17 @@ def test_cleanup_creator_all_effects(iid):
     # captured before cleanup(), which clears both attributes on the region
     fd = r.fd
     mmap_obj = r.mmap_obj
-    assert fd is not None
+    if sys.platform != "win32":
+        assert fd is not None
     assert mmap_obj is not None
 
     r.cleanup()
 
     assert mmap_obj.closed, "mmap should be closed after cleanup"
-    assert not os.path.exists(path), "creator should remove the file"
-    with pytest.raises(OSError):
-        os.fstat(fd)  # fd should be closed
+    assert not _backing_exists(path), "creator should release the backing object"
+    if sys.platform != "win32":
+        with pytest.raises(OSError):
+            os.fstat(fd)
 
 
 def test_cleanup_non_creator_all_effects(iid):
@@ -895,15 +1017,17 @@ def test_cleanup_non_creator_all_effects(iid):
     # captured before cleanup(), which clears both attributes on the region
     fd1 = r1.fd
     mmap_obj1 = r1.mmap_obj
-    assert fd1 is not None
+    if sys.platform != "win32":
+        assert fd1 is not None
     assert mmap_obj1 is not None
     try:
         r1.cleanup()
 
         assert mmap_obj1.closed, "mmap should be closed after cleanup"
-        assert os.path.exists(path), "non-creator must not remove the file"
-        with pytest.raises(OSError):
-            os.fstat(fd1)  # fd should be closed
+        assert _backing_exists(path), "creator must retain the backing object"
+        if sys.platform != "win32":
+            with pytest.raises(OSError):
+                os.fstat(fd1)
     finally:
         r0.cleanup()
         _cleanup_file(path)
@@ -914,6 +1038,41 @@ def test_cleanup_idempotent(iid):
     r = _make_region(iid)
     r.cleanup()
     r.cleanup()  # must be a no-op
+
+
+def test_shared_storage_survives_creator_until_last_view_closes(iid):
+    creator = _make_region(iid)
+    joiner = None
+    try:
+        creator.base_tensor.fill_(37)
+        joiner = _make_region(iid)
+        creator.cleanup()
+        assert (joiner.base_tensor == 37).all().item()
+        joiner.base_tensor.fill_(19)
+        assert (joiner.base_tensor == 19).all().item()
+    finally:
+        creator.cleanup()
+        if joiner is not None:
+            joiner.cleanup()
+    with _region(iid) as fresh:
+        assert fresh.base_tensor.count_nonzero().item() == 0
+
+
+def test_rejected_creator_releases_mapping(iid):
+    def reject(size):
+        raise RuntimeError("rejected CPU allocation")
+
+    with pytest.raises(RuntimeError, match="rejected CPU allocation"):
+        SharedOffloadRegion(
+            engine_id=iid,
+            num_chunks=4,
+            rank=0,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            creator_memory_check=reject,
+        )
+    with _region(iid) as fresh:
+        assert fresh.base_tensor.count_nonzero().item() == 0
 
 
 def test_cleanup_unregisters_every_pinned_chunk(iid, monkeypatch):
@@ -1167,6 +1326,30 @@ def test_wait_for_file_size_timeout(tmp_path):
 
 @pytest.mark.skip_global_cleanup
 def test_wait_for_file_size_rejects_unlinked_file(tmp_path):
+    if sys.platform == "win32":
+        # An abandoned creation lock is Windows' failed-creator signal.
+        api = _native_api()
+        name = _backing_name(str(uuid.uuid4()))
+        mutex = api.CreateMutexW(None, False, name + ".init")
+        assert mutex
+        acquired = []
+
+        def abandon():
+            acquired.append(api.WaitForSingleObject(mutex, 1000))
+
+        thread = threading.Thread(target=abandon)
+        thread.start()
+        thread.join(timeout=5)
+        try:
+            assert not thread.is_alive() and acquired == [0]
+            from vllm.v1.kv_offload.cpu.windows_mmap import WindowsSharedMapping
+
+            with pytest.raises(RuntimeError, match="creator exited"):
+                WindowsSharedMapping([(name, 0, PAGE_SIZE)])
+            assert not _backing_exists(name)
+        finally:
+            api.CloseHandle(mutex)
+        return
     path = tmp_path / "unlinked.mmap"
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -1183,7 +1366,10 @@ def test_wait_for_file_size_rejects_unlinked_file(tmp_path):
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+@pytest.mark.skipif(
+    sys.platform != "win32" and not os.path.isdir("/dev/shm"),
+    reason="requires shared memory",
+)
 def test_creator_memory_check_runs_only_for_creator(iid):
     checked_sizes: list[int] = []
     creator = SharedOffloadRegion(
@@ -1217,6 +1403,17 @@ def test_insufficient_space_raises_clear_error(monkeypatch):
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
 
     engine_id = str(uuid.uuid4())
+    if sys.platform == "win32":
+        def exhausted(*args):
+            ctypes.set_last_error(1455)  # ERROR_COMMITMENT_LIMIT
+            return 0
+
+        monkeypatch.setattr(_native_api(), "CreateFileMappingW", exhausted)
+        with pytest.raises(OSError) as error:
+            _make_region(engine_id)
+        assert error.value.winerror == 1455
+        assert not _backing_exists(_backing_name(engine_id))
+        return
     mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
     mock_open = MagicMock(return_value=9999)
     mock_unlink = MagicMock()
@@ -1255,6 +1452,15 @@ def test_ftruncate_failure_cleans_up_creator(monkeypatch):
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
 
     engine_id = str(uuid.uuid4())
+    if sys.platform == "win32":
+        monkeypatch.setattr(
+            _native_api(), "VirtualAlloc2",
+            MagicMock(side_effect=OSError("reservation failed")),
+        )
+        with pytest.raises(OSError, match="reservation failed"):
+            _make_region(engine_id)
+        assert not _backing_exists(_backing_name(engine_id))
+        return
     mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
     mock_unlink = MagicMock()
     mock_close = MagicMock()
@@ -1286,15 +1492,34 @@ def test_ftruncate_failure_cleans_up_creator(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_cleanup_keeps_region_mapped_while_buffers_are_exported(iid):
+@pytest.mark.parametrize("num_segments", [1, 3])
+@pytest.mark.parametrize("export_kind", ["ctypes", "torch", "numpy", "memoryview"])
+def test_cleanup_keeps_region_mapped_while_buffers_are_exported(
+    iid, monkeypatch, num_segments, export_kind
+):
     """A native user's buffer export must block unmapping -- unmapping under it
     would let the NIC write into reused address space. The pathname still goes."""
-    region = _make_region(iid)
-    export = ctypes.c_char.from_buffer(region.mmap_obj)
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    region = SharedOffloadRegion(
+        engine_id=iid, num_chunks=8, rank=0, kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE, num_segments=num_segments,
+    )
+    if export_kind == "ctypes":
+        export = ctypes.c_char.from_buffer(_raw_buffer(region.mmap_obj))
+    elif export_kind == "torch":
+        import torch
+
+        export = torch.frombuffer(_raw_buffer(region.mmap_obj), dtype=torch.uint8)
+    elif export_kind == "numpy":
+        import numpy as np
+
+        export = np.frombuffer(_raw_buffer(region.mmap_obj), dtype=np.uint8)
+    else:
+        export = _raw_buffer(region.mmap_obj)[1:]
     try:
         region.cleanup()
         assert region.mmap_obj is not None and not region.mmap_obj.closed
-        assert not os.path.exists(region.mmap_path), "pathname must still go"
+        assert not _backing_exists(region.mmap_path), "name must still go"
         assert region.mmap_obj[0:1] == b"\x00", "mapping must stay readable"
     finally:
         del export
@@ -1305,20 +1530,20 @@ def test_cleanup_keeps_region_mapped_while_buffers_are_exported(iid):
 def test_backing_file_unlinked_after_barrier(iid):
     """The file must exist until the barrier releases (late joiners need the
     name) and be gone right after, so no exit path can leak it."""
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = _backing_name(iid)
     seen_at_barrier = []
 
     region = _make_region(
-        iid, barrier=lambda: seen_at_barrier.append(os.path.exists(path))
+        iid, barrier=lambda: seen_at_barrier.append(_backing_exists(path))
     )
     try:
         assert seen_at_barrier == [True], "file must exist during rendezvous"
-        assert not os.path.exists(path), "name must be dropped after the barrier"
+        assert not _backing_exists(path), "name must be dropped after the barrier"
         assert region._creator is False, "nothing left for cleanup() to unlink"
         t = region.create_next_worker_view(PAGE_SIZE)
         t[:, :] = 7
         assert region.mmap_obj is not None
-        assert memoryview(region.mmap_obj)[0] == 7, "mapping must stay valid"
+        assert _raw_buffer(region.mmap_obj)[0] == 7, "mapping must stay valid"
         del t
     finally:
         region.cleanup()
@@ -1329,14 +1554,14 @@ def test_backing_file_unlinked_after_barrier(iid):
 def test_barrier_failure_unlinks_creator_and_raises(iid, populate_shard):
     """A failed rendezvous must remove the creator's file and re-raise, not
     leave a stub that wedges the next start in _wait_for_file_size."""
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = _backing_name(iid)
     with pytest.raises(RuntimeError, match="peer died"):
         _make_region(
             iid,
             barrier=MagicMock(side_effect=RuntimeError("peer died")),
             populate_shard=populate_shard,
         )
-    assert not os.path.exists(path)
+    assert not _backing_exists(path)
 
 
 @pytest.mark.parametrize("replicated", [False, True])
@@ -1344,14 +1569,18 @@ def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
     """With a real cross-process barrier every worker maps one shared inode,
     the name is gone while they run, and SIGKILL leaks nothing."""
     num_workers = 2
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = _backing_name(iid)
     ctx = get_mp_context()
     barrier = ctx.Barrier(num_workers)
     done_queue = ctx.Queue()
+    hold_event = ctx.Event()
     procs = [
         ctx.Process(
             target=_mp_barrier_construct_and_hold,
-            args=(iid, rank, num_workers, barrier, rank + 1, done_queue, replicated),
+            args=(
+                iid, rank, num_workers, barrier, rank + 1, done_queue,
+                hold_event, replicated,
+            ),
         )
         for rank in range(num_workers)
     ]
@@ -1361,17 +1590,18 @@ def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
         results = [done_queue.get(timeout=30) for _ in range(num_workers)]
         for r in results:
             assert r["error"] is None, f"rank {r['rank']}: {r['error']}"
-        assert len({r["inode"] for r in results}) == 1, "workers split onto two files"
+        if sys.platform != "win32":
+            assert len({r["inode"] for r in results}) == 1, "workers split onto two files"
         assert not any(r["path_exists"] for r in results)
         assert all(r["contents_match"] for r in results)
         assert sum(r["populate_calls"] for r in results) == num_workers
-        assert not os.path.exists(path)
+        assert not _backing_exists(path)
     finally:
         for p in procs:
             p.kill()  # SIGKILL: no cleanup() runs
             p.join(timeout=10)
 
-    assert not os.path.exists(path), "SIGKILL must not leak the file"
+    assert not _backing_exists(path), "hard termination must not leak the backing"
     with _region(iid) as restarted:
         assert restarted._creator is True, "restart must be able to create anew"
 
@@ -1392,21 +1622,24 @@ def test_setup_failure_before_barrier_releases_peers(
     failure = MagicMock(side_effect=ValueError("setup failed"))
     memory_check = failure if failure_phase == "memory" else None
     if failure_phase == "shm":
-        monkeypatch.setattr(region_module, "check_shm_free_space", failure)
+        if sys.platform == "win32":
+            monkeypatch.setattr(_native_api(), "CreateFileMappingW", failure)
+        else:
+            monkeypatch.setattr(region_module, "check_shm_free_space", failure)
     elif failure_phase in ("probe", "population", "population_view"):
 
         def populate(mm, offset, length):
-            failure(memoryview(mm) if failure_phase == "population_view" else None)
+            failure(_raw_buffer(mm) if failure_phase == "population_view" else None)
 
         monkeypatch.setattr(
             region_module,
             "_get_populate_write_fn",
             failure if failure_phase == "probe" else lambda mm: populate,
         )
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    path = _backing_name(iid)
     seen_at_barrier = []
     barrier = MagicMock(
-        side_effect=lambda: seen_at_barrier.append(os.path.exists(path))
+        side_effect=lambda: seen_at_barrier.append(_backing_exists(path))
     )
 
     with pytest.raises(ValueError, match="setup failed"):
@@ -1429,17 +1662,51 @@ def test_setup_failure_before_barrier_releases_peers(
     )
 
 
-def test_mmap_failure_unlinks_creator_before_releasing_peers(iid, monkeypatch):
+@pytest.mark.parametrize("fail_at", [0, 1, 2])
+def test_mmap_failure_unlinks_creator_before_releasing_peers(
+    iid, monkeypatch, fail_at
+):
     """A creator that fails after sizing the file must drop it before arriving
     at the barrier, so the next start does not land on a stale file."""
-    path = f"/dev/shm/vllm_offload_{iid}.mmap"
-    monkeypatch.setattr("mmap.mmap", MagicMock(side_effect=OSError("mmap")))
+    path = _backing_name(iid)
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    attempted = []
+    if sys.platform == "win32":
+        original = _native_api().MapViewOfFile3
+
+        def mapping(*args):
+            attempted.append(args[2])
+            if len(attempted) == fail_at + 1:
+                raise OSError("mmap")
+            return original(*args)
+
+        monkeypatch.setattr(_native_api(), "MapViewOfFile3", mapping)
+    else:
+        original = region_module._libc_mmap()
+
+        def mapping(*args):
+            attempted.append(args[0])
+            if len(attempted) == fail_at + 1:
+                ctypes.set_errno(errno.ENOMEM)
+                return ctypes.c_void_p(-1).value
+            return original(*args)
+
+        monkeypatch.setattr(region_module, "_libc_mmap", lambda: mapping)
     seen_at_barrier = []
 
-    with pytest.raises(OSError, match="mmap"):
-        _make_region(iid, barrier=lambda: seen_at_barrier.append(os.path.exists(path)))
+    with pytest.raises(OSError):
+        SharedOffloadRegion(
+            engine_id=iid, num_chunks=5, rank=0,
+            kv_bytes_per_chunk=2 * PAGE_SIZE, cpu_page_size=PAGE_SIZE,
+            num_segments=3,
+            barrier=lambda: seen_at_barrier.append(_backing_exists(path)),
+        )
 
     assert seen_at_barrier == [False], "file must be gone before peers release"
+    assert len(attempted) == fail_at + 1
+    assert not any(_backing_exists(name) for name in (path, path + ".1", path + ".2"))
+    if sys.platform == "win32":
+        assert _windows_memory_info(attempted[0]).state == 0x10000  # MEM_FREE
 
 
 @pytest.mark.parametrize("failure_phase", ["shm", "population"])
@@ -1450,7 +1717,10 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     failure = MagicMock(side_effect=RuntimeError("setup failed"))
     if failure_phase == "shm":
-        monkeypatch.setattr(region, "check_shm_free_space", failure)
+        if sys.platform == "win32":
+            monkeypatch.setattr(_native_api(), "CreateFileMappingW", failure)
+        else:
+            monkeypatch.setattr(region, "check_shm_free_space", failure)
     else:
         monkeypatch.setattr(region, "_get_populate_write_fn", lambda mm: failure)
 
@@ -1467,4 +1737,4 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
         )
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
-    assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+    assert not _backing_exists(_backing_name(iid))

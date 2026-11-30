@@ -4,6 +4,7 @@
 
 import mmap
 import os
+import sys
 
 import torch
 
@@ -42,6 +43,17 @@ def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Te
     """
     page_size = hugepage_size or mmap.PAGESIZE
     nbytes = round_up(max(nbytes, 1), page_size)
+    if sys.platform == "win32":
+        if hugepage_size is not None:
+            raise ValueError("Explicit huge pages are not supported on Windows")
+        try:
+            buf = mmap.mmap(-1, nbytes, access=mmap.ACCESS_WRITE)
+            _get_populate_write_fn(buf)(buf, 0, nbytes)
+        except OSError as e:
+            raise RuntimeError(
+                f"Cannot allocate {nbytes / 2**30:.2f} GiB of CPU KV memory: {e}"
+            ) from e
+        return torch.frombuffer(buf, dtype=torch.int8)
     kind = f"{page_size >> 20} MiB HugeTLB" if hugepage_size else "ordinary"
     flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
     if hugepage_size:

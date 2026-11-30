@@ -10,7 +10,9 @@ from vllm.v1.simple_kv_offload.host_buffer import (
     parse_hugepage_size,
 )
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux mm APIs")
+pytestmark = pytest.mark.skipif(
+    sys.platform not in ("linux", "win32"), reason="Linux or Windows memory APIs"
+)
 
 
 @pytest.mark.parametrize(
@@ -31,7 +33,20 @@ def test_buffer_rounds_up_to_whole_pages():
     assert buf.nbytes == 2 * mmap.PAGESIZE
 
 
+def test_buffers_are_zeroed_writable_and_independent():
+    first = alloc_host_buffer(mmap.PAGESIZE + 1)
+    second = alloc_host_buffer(mmap.PAGESIZE + 1)
+    assert first.count_nonzero().item() == 0
+    first.fill_(37)
+    assert (first == 37).all().item()
+    assert second.count_nonzero().item() == 0
+
+
 def test_hugepage_buffer_takes_pages_from_the_pool(free_hugepages, hugepage_with_free):
+    if sys.platform == "win32":
+        with pytest.raises(ValueError, match="huge pages.*Windows"):
+            alloc_host_buffer(mmap.PAGESIZE, 2 << 20)
+        return
     page = hugepage_with_free(2)
     free = free_hugepages(page)
     buf = alloc_host_buffer(page + 1, page)
@@ -41,6 +56,10 @@ def test_hugepage_buffer_takes_pages_from_the_pool(free_hugepages, hugepage_with
 
 @pytest.mark.parametrize("page", [2 << 20, 1 << 30])
 def test_hugepage_buffer_fails_closed_when_pool_is_short(free_hugepages, page):
+    if sys.platform == "win32":
+        with pytest.raises(ValueError, match="huge pages.*Windows"):
+            alloc_host_buffer(page, page)
+        return
     free = free_hugepages(page)
     if free < 0:
         pytest.skip(f"no {page >> 20} MiB hugepage pool")

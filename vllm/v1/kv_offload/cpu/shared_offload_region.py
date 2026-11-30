@@ -6,6 +6,7 @@ import errno
 import functools
 import mmap
 import os
+import sys
 import time
 from collections.abc import Callable, Iterator
 from ctypes import c_int, c_long, c_size_t, c_void_p
@@ -19,6 +20,7 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_offload.cpu.host_register import host_unregister
+from vllm.v1.kv_offload.cpu.windows_mmap import WindowsSharedMapping
 
 logger = init_logger(__name__)
 
@@ -66,7 +68,7 @@ def _fallback_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> N
     # Touch one byte per page via a read-modify-write so existing bytes are
     # preserved — a peer worker may have already written KV data into this
     # shared mmap by the time we run on a kernel without MADV_POPULATE_WRITE.
-    arr = np.frombuffer(mmap_obj, dtype=np.uint8)
+    arr = np.frombuffer(getattr(mmap_obj, "buffer", mmap_obj), dtype=np.uint8)
     arr[offset : offset + length : mmap.PAGESIZE] |= 0
 
 
@@ -74,6 +76,8 @@ def _get_populate_write_fn(
     mmap_obj: mmap.mmap,
 ) -> Callable[[mmap.mmap, int, int], None]:
     """Select the pre-faulting method once for this mmap."""
+    if sys.platform == "win32":
+        return _fallback_populate_write
     try:
         _madvise_populate_write(mmap_obj, 0, mmap.PAGESIZE)
     except OSError as e:
@@ -103,6 +107,7 @@ class SharedOffloadRegion:
     share, for layouts where every worker maps the same bytes. The barrier
     also waits for all shards to finish pre-faulting before returning.
     ``num_segments`` splits backing files beneath the contiguous mapping.
+    Windows maps named pagefile-backed sections into the same contiguous layout.
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
@@ -150,6 +155,11 @@ class SharedOffloadRegion:
             self._worker_offset = rank * cpu_page_size
             # exclusive upper bound for this worker's area within each row
             self._worker_area_end = (rank + 1) * cpu_page_size
+        if sys.platform == "win32":
+            self._init_windows_mapping(
+                engine_id, barrier, creator_memory_check, populate_shard
+            )
+            return
         barriers_remaining = 2 if populate_shard is not None else 1
         try:
             try:
@@ -278,6 +288,69 @@ class SharedOffloadRegion:
             logger.debug(
                 "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
             )
+
+    def _init_windows_mapping(
+        self,
+        engine_id: str,
+        barrier: Callable[[], None] | None,
+        creator_memory_check: Callable[[int], None] | None,
+        populate_shard: tuple[int, int] | None,
+    ) -> None:
+        self.mmap_path = rf"Local\vllm_offload_{engine_id}"
+        self._segments = [
+            (f"{self.mmap_path}.{i}" if i else self.mmap_path, offset, length)
+            for i, (_, offset, length) in enumerate(self._segments)
+        ]
+        self.fd = None
+        self.mmap_obj = None
+        self._base = None
+        self._views = []
+        self._canonical_offset = 0
+        self.is_pinned = False
+        self.pinned_addresses = []
+        barriers_remaining = 2 if populate_shard is not None else 1
+
+        try:
+            self.mmap_obj = WindowsSharedMapping(
+                self._segments, creator_memory_check
+            )
+            self._creator = self.mmap_obj.created
+            if barrier is not None:
+                barriers_remaining -= 1
+                barrier()
+                self.mmap_obj.unlink()
+                self._creator = False
+
+            self._base = torch.frombuffer(self.mmap_obj.buffer, dtype=torch.int8)
+            populate = _get_populate_write_fn(self.mmap_obj)
+            if populate_shard is not None:
+                index, count = populate_shard
+                share = round_up(cdiv(self.total_size_bytes, count), self.page_size)
+                start = min(index * share, self.total_size_bytes)
+                if start < self.total_size_bytes:
+                    populate(
+                        self.mmap_obj, start, min(share, self.total_size_bytes - start)
+                    )
+                if barrier is not None:
+                    barriers_remaining -= 1
+                    barrier()
+            elif self.rank is not None:
+                for offset, length in self.iter_worker_slot_ranges():
+                    populate(self.mmap_obj, offset, length)
+            else:
+                populate(self.mmap_obj, 0, self.total_size_bytes)
+        except Exception:
+            self.cleanup()
+            if barrier is not None:
+                for _ in range(barriers_remaining):
+                    try:
+                        barrier()
+                    except Exception:
+                        logger.warning(
+                            "Failed to release peers waiting at the mmap barrier",
+                            exc_info=True,
+                        )
+            raise
 
     def _map_segments(self) -> None:
         """Replace the anonymous mapping with the segment files, back to back."""
@@ -463,6 +536,8 @@ class SharedOffloadRegion:
             except Exception:
                 logger.warning("Failed to close fd %s", self.fd, exc_info=True)
             self.fd = None
+        if sys.platform == "win32":
+            self._creator = False
         if self._creator and getattr(self, "mmap_path", None):
             try:
                 self._unlink()
