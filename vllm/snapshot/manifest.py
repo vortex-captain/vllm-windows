@@ -248,6 +248,11 @@ def write_manifest_atomic(path: Path, manifest: SnapshotManifest) -> None:
 def read_manifest(path: Path) -> SnapshotManifest:
     """Read a snapshot published by atomically installing its manifest."""
     path = Path(path)
+    if os.name == "nt":
+        from vllm.snapshot.windows import open_private_manifest
+
+        return _read_manifest_from_fd(open_private_manifest(path))
+
     validate_artifact_root(path, creating=False)
     manifest_path = path / "manifest.json"
     if manifest_path.is_symlink():
@@ -259,6 +264,10 @@ def read_manifest(path: Path) -> SnapshotManifest:
         raise SnapshotSecurityError(
             f"manifest does not exist: {manifest_path}"
         ) from error
+    return _read_manifest_from_fd(file_descriptor)
+
+
+def _read_manifest_from_fd(file_descriptor: int) -> SnapshotManifest:
     try:
         with os.fdopen(file_descriptor, encoding="utf-8") as manifest_file:
             payload = manifest_file.read()

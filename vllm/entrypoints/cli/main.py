@@ -40,6 +40,17 @@ def main():
     if maybe_run_omni():
         return
 
+    if sys.platform == "win32" and sys.argv[1:3] == ["snapshot", "inspect"]:
+        # Offline inspection doesn't need the engine or the POSIX launchers.
+        from vllm.entrypoints.cli.snapshot import SnapshotSubcommand
+        from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+        parser = FlexibleArgumentParser(description="vLLM CLI")
+        command = SnapshotSubcommand()
+        command.subparser_init(parser.add_subparsers())
+        command.cmd(parser.parse_args())
+        return
+
     import vllm.entrypoints.cli.benchmark.main
     import vllm.entrypoints.cli.collect_env
     import vllm.entrypoints.cli.download_kernels

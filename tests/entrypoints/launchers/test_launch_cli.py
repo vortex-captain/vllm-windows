@@ -187,7 +187,14 @@ def test_snapshot_environment_contract(
 
     artifact = tmp_path / "snapshot"
     artifact.mkdir(mode=0o700)
-    write_manifest_atomic(artifact, _manifest(environment=tuple(environment.items())))
+    saved = _manifest(environment=tuple(environment.items()))
+    if sys.platform == "win32":
+        # Windows inspects a copy; publishing the snapshot requires Linux.
+        (artifact / "manifest.json").write_text(
+            saved.model_dump_json(), encoding="utf-8"
+        )
+    else:
+        write_manifest_atomic(artifact, saved)
     before = os.environ.copy()
 
     _run_cli(["snapshot", "inspect", str(artifact)])

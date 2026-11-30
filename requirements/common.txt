@@ -1,6 +1,7 @@
 regex # Replace re for higher-performance regex matching
 cachetools
 psutil
+pywin32; sys_platform == "win32"  # Native ACL checks for snapshot inspection.
 sentencepiece  # Required for LLaMA tokenizer.
 numpy
 requests >= 2.33.0

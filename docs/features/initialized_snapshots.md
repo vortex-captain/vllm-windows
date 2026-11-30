@@ -12,7 +12,7 @@ configuration on the same machine. It is not a portable model artifact.
 
 ## Requirements
 
-Snapshots currently require:
+Creating and restoring snapshots currently require:
 
 - Linux on x86-64 with one NVIDIA GPU.
 - TP1 with one unauthenticated plaintext HTTP server. Other parallel sizes,
@@ -111,6 +111,14 @@ still contain process secrets, so treat it as sensitive data. Restore reloads
 model files and KV cache before binding HTTP, then reproduces the canary or
 tears down the restored tree. The inspect command prints that identity and
 canary without executing the saved process.
+
+On Windows, `vllm snapshot inspect C:\private\snapshot` can inspect a copy of
+`manifest.json`; the process images are not needed. Use a local fixed drive with
+persistent ACLs (such as NTFS). The snapshot directory and manifest must grant
+access only to your account or trusted system principals (SYSTEM, local
+Administrators, and TrustedInstaller). Their ancestors may be readable by
+other users but must not allow them to replace path components. Inspection
+rejects junctions and other reparse points and does not change any permissions.
 
 ## Restore behavior
 
