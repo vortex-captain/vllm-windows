@@ -553,7 +553,7 @@ def test_triton_unified_attention_per_token_head_scale(
     block_size: int,
 ):
     """End-to-end: quantized KV with per-token-head scale caches."""
-    from vllm.utils.math_utils import next_power_of_2
+    from vllm.utils.math_utils import largest_power_of_2_divisor, next_power_of_2
     from vllm.v1.attention.ops.triton_unified_attention import unified_attention
 
     torch.set_default_device(DEVICE_TYPE)
@@ -580,48 +580,27 @@ def test_triton_unified_attention_per_token_head_scale(
     value_cache_bf16 = torch.randn_like(key_cache_bf16)
 
     if is_int4:
-        # Asymmetric quantization reference (matches the Triton kernel).
-        kf = key_cache_bf16.float()
-        vf = value_cache_bf16.float()
-        k_min = kf.amin(dim=-1)
-        k_max = kf.amax(dim=-1)
-        v_min = vf.amin(dim=-1)
-        v_max = vf.amax(dim=-1)
-        k_scale_cache = ((k_max - k_min) / 15.0).clamp(min=1e-6).to(torch.float32)
-        v_scale_cache = ((v_max - v_min) / 15.0).clamp(min=1e-6).to(torch.float32)
-        k_zp = (-k_min / k_scale_cache).round().clamp(0, 15)
-        v_zp = (-v_min / v_scale_cache).round().clamp(0, 15)
 
-        key_cache_q_full = (
-            (kf / k_scale_cache[..., None] + k_zp[..., None]).round().clamp(0, 15)
+        def _int4_cache_and_ref(cache: torch.Tensor):
+            # The packed reader expects rotated K/V, not model-space K/V.
+            rotated = single_rht(cache.float()).to(cache.dtype).float()
+            lo, hi = torch.aminmax(rotated, dim=-1, keepdim=True)
+            scale = ((hi - lo) / 15).clamp(min=1e-6)
+            zp = (-lo / scale).round().clamp(0, 15)
+            q = (rotated / scale + zp).round().clamp(0, 15).to(torch.uint8)
+            packed = q[..., 0::2] | (q[..., 1::2] << 4)
+
+            scale_bits = scale.view(torch.int32) & -16
+            packed_scale = (scale_bits | zp.int()).view(torch.float32).squeeze(-1)
+            # Plain BF16 attention needs the same stored values in model space.
+            deq = (q.float() - zp) * scale_bits.view(torch.float32)
+            ref = single_rht(deq, inverse=True) / largest_power_of_2_divisor(head_size)
+            return packed, packed_scale, ref
+
+        key_cache_q, k_scale_cache, key_cache_deq = _int4_cache_and_ref(key_cache_bf16)
+        value_cache_q, v_scale_cache, value_cache_deq = _int4_cache_and_ref(
+            value_cache_bf16
         )
-        value_cache_q_full = (
-            (vf / v_scale_cache[..., None] + v_zp[..., None]).round().clamp(0, 15)
-        )
-
-        # Dequantized reference: x_hat = (q - zp) * scale
-        key_cache_deq = (key_cache_q_full - k_zp[..., None]) * k_scale_cache[..., None]
-        value_cache_deq = (value_cache_q_full - v_zp[..., None]) * v_scale_cache[
-            ..., None
-        ]
-
-        # Pack two uint4 values into one byte
-        def _pack_int4(data_float):
-            u = data_float.to(torch.uint8)
-            lo = u[..., 0::2]
-            hi = u[..., 1::2]
-            return (lo & 0xF) | ((hi & 0xF) << 4)
-
-        key_cache_q = _pack_int4(key_cache_q_full)
-        value_cache_q = _pack_int4(value_cache_q_full)
-
-        # Steganography: pack zp into low 4 bits of scale
-        k_zp_int = k_zp.to(torch.int32)
-        k_bits = k_scale_cache.view(torch.int32)
-        k_scale_cache = ((k_bits & -16) | (k_zp_int & 0xF)).view(torch.float32)
-        v_zp_int = v_zp.to(torch.int32)
-        v_bits = v_scale_cache.view(torch.int32)
-        v_scale_cache = ((v_bits & -16) | (v_zp_int & 0xF)).view(torch.float32)
     else:
         # Symmetric quantization for int8/fp8.
         k_absmax = key_cache_bf16.float().abs().amax(dim=-1)
@@ -727,12 +706,4 @@ def test_triton_unified_attention_per_token_head_scale(
         softmax_segm_expsum=softmax_segm_expsum,
     )
 
-    # Coarser quantization → wider tolerance.
-    if is_int4:
-        # Hopper's attention reduction order can move a few BF16 elements by
-        # just over 1.0 after INT4 quantization.
-        atol = 1.1 if current_platform.is_device_capability_family(90) else 0.5
-        rtol = 0.5
-    else:
-        atol, rtol = 5e-2, 5e-2
-    torch.testing.assert_close(output_q, output_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
