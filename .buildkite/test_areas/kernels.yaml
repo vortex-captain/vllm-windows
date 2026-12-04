@@ -939,6 +939,7 @@ steps:
   - csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu
   - csrc/ops.h
   - csrc/torch_bindings.cpp
+  - tests/kernels/attention/test_attention_selector.py
   - tests/kernels/attention/test_flashinfer_mla_decode.py
   - tests/kernels/attention/test_minimax_m3_msa_cutlass_sparse_decode.py
   - tests/kernels/attention/test_cache.py
