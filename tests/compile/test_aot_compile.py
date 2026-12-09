@@ -43,24 +43,10 @@ from ..utils import create_new_process_for_each_test
 
 
 @pytest.fixture
-def vllm_tmp_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> Path:
+def vllm_tmp_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Fixture that sets VLLM_CACHE_ROOT to a temporary directory."""
-    cache_root = tmp_path / "vllm_cache"
-    if sys.platform == "win32":
-        import _winapi
-
-        # Keep the compiler cwd short, but let pytest retain any still-loaded DLLs.
-        short_dir = tempfile.TemporaryDirectory()
-        request.addfinalizer(short_dir.cleanup)
-        cache_root = Path(short_dir.name) / "c"
-        _winapi.CreateJunction(str(tmp_path), str(cache_root))
-        # Each kernel has its own build directory. Repeating its hash in MSVC's
-        # default .obj filename would still exceed MAX_PATH.
-        monkeypatch.setenv("CL", "/Foout.obj", prepend=" ")
-    monkeypatch.setenv("VLLM_CACHE_ROOT", str(cache_root))
-    return cache_root
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "vllm_cache"))
+    return tmp_path
 
 
 def reference_fn(x: torch.Tensor):
@@ -254,6 +240,7 @@ def test_sparse_activation_standalone_aot_preserves_dependencies(
         m.setenv("VLLM_USE_AOT_COMPILE", "1")
         m.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "1")
         m.setenv("VLLM_USE_STANDALONE_COMPILE", "1")
+        m.setenv("VLLM_CACHE_ROOT", str(vllm_tmp_cache / "vllm_cache"))
 
         vllm_config = make_vllm_config()
         torch.manual_seed(0)
@@ -537,7 +524,7 @@ def test_standalone_compile_correctness():
 
 @pytest.mark.skipif(not is_torch_equal_or_newer("2.10.0"), reason="requires torch 2.10")
 @create_new_process_for_each_test("spawn")
-def test_gpt2_cache_hit(monkeypatch: pytest.MonkeyPatch):
+def test_gpt2_cache_hit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Test that compiling gpt2 twice results in a cache hit.
 
     Counter values are read from the EngineCore subprocess via
@@ -558,8 +545,9 @@ def test_gpt2_cache_hit(monkeypatch: pytest.MonkeyPatch):
     # collective_rpc(callable) requires pickle-based serialization.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
-    with monkeypatch.context() as m, tempfile.TemporaryDirectory() as tmpdirname:
-        m.setenv("VLLM_CACHE_ROOT", tmpdirname)
+    with monkeypatch.context() as m:
+        # Exercise cold compilation and reload under a nested cache root.
+        m.setenv("VLLM_CACHE_ROOT", str(tmp_path / "model-cache" / "vllm"))
         m.setenv("VLLM_USE_AOT_COMPILE", "1")
         # First compilation - initialize model and generate
         llm_model = LLM(
