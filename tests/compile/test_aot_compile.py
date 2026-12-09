@@ -56,6 +56,9 @@ def vllm_tmp_cache(
         request.addfinalizer(short_dir.cleanup)
         cache_root = Path(short_dir.name) / "c"
         _winapi.CreateJunction(str(tmp_path), str(cache_root))
+        # Each kernel has its own build directory. Repeating its hash in MSVC's
+        # default .obj filename would still exceed MAX_PATH.
+        monkeypatch.setenv("CL", "/Foout.obj", prepend=" ")
     monkeypatch.setenv("VLLM_CACHE_ROOT", str(cache_root))
     return cache_root
 
