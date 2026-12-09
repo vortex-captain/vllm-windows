@@ -43,10 +43,21 @@ from ..utils import create_new_process_for_each_test
 
 
 @pytest.fixture
-def vllm_tmp_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def vllm_tmp_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> Path:
     """Fixture that sets VLLM_CACHE_ROOT to a temporary directory."""
-    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "vllm_cache"))
-    return tmp_path
+    cache_root = tmp_path / "vllm_cache"
+    if sys.platform == "win32":
+        import _winapi
+
+        # Keep the compiler cwd short, but let pytest retain any still-loaded DLLs.
+        short_dir = tempfile.TemporaryDirectory()
+        request.addfinalizer(short_dir.cleanup)
+        cache_root = Path(short_dir.name) / "c"
+        _winapi.CreateJunction(str(tmp_path), str(cache_root))
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(cache_root))
+    return cache_root
 
 
 def reference_fn(x: torch.Tensor):
@@ -240,7 +251,6 @@ def test_sparse_activation_standalone_aot_preserves_dependencies(
         m.setenv("VLLM_USE_AOT_COMPILE", "1")
         m.setenv("VLLM_USE_MEGA_AOT_ARTIFACT", "1")
         m.setenv("VLLM_USE_STANDALONE_COMPILE", "1")
-        m.setenv("VLLM_CACHE_ROOT", str(vllm_tmp_cache / "vllm_cache"))
 
         vllm_config = make_vllm_config()
         torch.manual_seed(0)
