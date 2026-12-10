@@ -3,6 +3,7 @@
 # ruff: noqa: E402
 import importlib.util
 import os
+import sys
 
 
 def _get_torch_root():
@@ -166,6 +167,63 @@ os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
 # see https://github.com/vllm-project/vllm/issues/10480 and
 # https://github.com/vllm-project/vllm/issues/10619.
 os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+
+
+def _patch_windows_inductor_build_paths() -> None:
+    if sys.platform != "win32":
+        return
+
+    import _winapi
+    import re
+    import tempfile
+    from ctypes.wintypes import MAX_PATH
+    from pathlib import Path
+
+    from torch._inductor import cpp_builder
+
+    run = cpp_builder.run_compile_cmd
+    if getattr(run, "_vllm_patched", False):
+        return
+
+    def run_compile_cmd(cmd_line: str, cwd: str) -> None:
+        cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+        build_dir = Path(cwd)
+        name = build_dir.name.removesuffix("_CxxBuild")
+        obj_path = os.path.join(cwd, f"{name}.obj")
+        if (
+            not cache
+            or name == build_dir.name
+            or build_dir.drive.startswith("\\\\")  # Junctions cannot target UNC shares.
+            or not build_dir.is_relative_to(cache)
+            # Keep the 12-character headroom used by legacy Windows directory APIs.
+            or len(obj_path.encode("utf-16-le")) < 2 * (MAX_PATH - 12)
+        ):
+            return run(cmd_line, cwd)
+
+        # MSVC repeats the kernel hash in the .obj filename. Give it short
+        # paths to the same working directory and cache, for this command only.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = os.path.join(tmp, "w")
+            _winapi.CreateJunction(os.path.abspath(cwd), work)
+            _winapi.CreateJunction(os.path.abspath(cache), os.path.join(tmp, "c"))
+            # CppBuilder emits forward slashes. Only rewrite path arguments,
+            # not e.g. a /D definition that embeds a persistent cache path.
+            # Some callers preserve /./ and repeated slashes; others normalize.
+            prefixes = "|".join(
+                re.escape(p.rstrip("/") + "/")
+                for p in (cache.replace("\\", "/"), Path(cache).as_posix())
+            )
+            cmd_line = re.sub(
+                rf'(?<!\S)((?:/F[eoip]|/LIBPATH:)?"?)(?:{prefixes})',
+                r"\g<1>../c/",
+                cmd_line,
+                flags=re.IGNORECASE,
+            )
+            run(cmd_line, work)
+
+    run_compile_cmd._vllm_patched = True  # type: ignore[attr-defined]
+    cpp_builder.run_compile_cmd = run_compile_cmd
+
 
 # Enable Triton autotuning result caching to disk by default.
 # Without this, Triton re-runs autotuning on every process restart,

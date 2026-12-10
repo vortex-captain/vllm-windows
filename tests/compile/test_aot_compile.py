@@ -524,7 +524,7 @@ def test_standalone_compile_correctness():
 
 @pytest.mark.skipif(not is_torch_equal_or_newer("2.10.0"), reason="requires torch 2.10")
 @create_new_process_for_each_test("spawn")
-def test_gpt2_cache_hit(monkeypatch: pytest.MonkeyPatch):
+def test_gpt2_cache_hit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """Test that compiling gpt2 twice results in a cache hit.
 
     Counter values are read from the EngineCore subprocess via
@@ -545,8 +545,9 @@ def test_gpt2_cache_hit(monkeypatch: pytest.MonkeyPatch):
     # collective_rpc(callable) requires pickle-based serialization.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
-    with monkeypatch.context() as m, tempfile.TemporaryDirectory() as tmpdirname:
-        m.setenv("VLLM_CACHE_ROOT", tmpdirname)
+    with monkeypatch.context() as m:
+        # Exercise cold compilation and reload under a nested cache root.
+        m.setenv("VLLM_CACHE_ROOT", str(tmp_path / "model-cache" / "vllm"))
         m.setenv("VLLM_USE_AOT_COMPILE", "1")
         # First compilation - initialize model and generate
         llm_model = LLM(
