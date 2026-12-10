@@ -834,6 +834,63 @@ class CudaCommunicator(DeviceCommunicatorBase):
         output = self._get_symm_scratch(role, shape, dtype, device)
         return output if is_symmetric_memory_tensor(output) else None
 
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled or not input_.is_cuda:
+            return super().all_to_all_single(
+                input_,
+                output_split_sizes=output_split_sizes,
+                input_split_sizes=input_split_sizes,
+            )
+        input_ = input_.contiguous()
+        if input_split_sizes is None:
+            assert input_.shape[0] % self.world_size == 0
+            input_split_sizes = [input_.shape[0] // self.world_size] * self.world_size
+        if output_split_sizes is None:
+            output = torch.empty_like(input_)
+            output_split_sizes = [output.shape[0] // self.world_size] * self.world_size
+        else:
+            output = torch.empty(
+                (sum(output_split_sizes), *tuple(input_.shape[1:])),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+        pynccl_comm.all_to_all_single(
+            output, input_, output_split_sizes, input_split_sizes
+        )
+        return output
+
+    def gather(
+        self, input_: torch.Tensor, dst: int = 0, dim: int = -1
+    ) -> torch.Tensor | None:
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled or not input_.is_cuda:
+            return super().gather(input_, dst=dst, dim=dim)
+
+        world_size = self.world_size
+        assert -input_.dim() <= dim < input_.dim(), (
+            f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+        )
+        if dim < 0:
+            dim += input_.dim()
+
+        if self.rank_in_group == dst:
+            gather_list = [torch.empty_like(input_) for _ in range(world_size)]
+        else:
+            gather_list = None
+        pynccl_comm.gather(gather_list, input_, dst=dst)
+        if self.rank_in_group == dst:
+            assert gather_list is not None
+            return torch.cat(gather_list, dim=dim)
+        return None
+
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
         """Sends a tensor to the destination rank in a blocking way."""
         """NOTE: `dst` is the local rank of the destination rank."""

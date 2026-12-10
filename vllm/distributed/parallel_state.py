@@ -486,7 +486,10 @@ class GroupCoordinator:
 
         # VLLM_DISTRIBUTED_USE_SPLIT_GROUP gates the new ``split_group``
         # codepath. Default (False) preserves the legacy ``new_group`` path.
-        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+        if (
+            envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP
+            and str(torch_distributed_backend) != "gloo"
+        ):
             self_device_group, self_cpu_group = _create_subgroups_split_group(
                 group_ranks, group_name, torch_distributed_backend
             )
@@ -1974,6 +1977,16 @@ def init_distributed_environment(
                 rank,
                 distributed_init_method,
             )
+    if not torch.distributed.is_backend_available(backend):
+        logger.warning(
+            "Distributed backend %s is not available; falling back to gloo.",
+            backend,
+        )
+        assert torch.distributed.is_gloo_available(), (
+            "Fallback Gloo backend is not available."
+        )
+        backend = "gloo"
+
     if not torch.distributed.is_initialized():
         logger.info(
             "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
@@ -1987,21 +2000,12 @@ def init_distributed_environment(
             "distributed_init_method must be provided when initializing "
             "distributed environment"
         )
-        if not torch.distributed.is_backend_available(backend):
-            logger.warning(
-                "Distributed backend %s is not available; falling back to gloo.",
-                backend,
-            )
-            assert torch.distributed.is_gloo_available(), (
-                "Fallback Gloo backend is not available."
-            )
-            backend = "gloo"
         store = world_pg_store
         if store is None and distributed_init_method.startswith("file://"):
             store = torch.distributed.FileStore(
                 distributed_init_method.removeprefix("file://"), world_size
             )
-        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and backend != "gloo":
             # split_group needs local_rank early to compute device_id for
             # the eager init. local_rank is not available in torch
             # ProcessGroup, see https://github.com/pytorch/pytorch/issues/122816
@@ -2042,7 +2046,11 @@ def init_distributed_environment(
                     "Elastic EP is not yet supported with multi-node TP/PP"
                 )
 
-    if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and torch.accelerator.is_available():
+    if (
+        envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP
+        and backend != "gloo"
+        and torch.accelerator.is_available()
+    ):
         _validate_default_pg_for_split_group()
 
     # set the local rank

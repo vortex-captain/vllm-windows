@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import importlib.util
 import os
+import sys
 from collections.abc import Generator, Mapping
 
 import torch
@@ -15,6 +16,28 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+
+def _find_windows_nccl_dll() -> str:
+    """Resolve `nccl.dll` on Windows from `nvidia.nccl`, `NCCL_HOME`, or PATH."""
+    try:
+        spec = importlib.util.find_spec("nvidia.nccl")
+        if spec and (locs := getattr(spec, "submodule_search_locations", None)):
+            for loc in locs:
+                for rel in ("bin", "lib"):
+                    candidate = os.path.join(loc, rel, "nccl.dll")
+                    if os.path.isfile(candidate):
+                        return candidate
+    except Exception as e:
+        logger.debug("Failed to find nccl.dll from nvidia.nccl package: %s", e)
+
+    nccl_home = os.environ.get("NCCL_HOME")
+    if nccl_home:
+        candidate = os.path.join(nccl_home, "bin", "nccl.dll")
+        if os.path.isfile(candidate):
+            return candidate
+
+    return "nccl.dll"
 
 
 def find_nccl_library() -> str:
@@ -29,7 +52,9 @@ def find_nccl_library() -> str:
         )
     else:
         if torch.version.cuda is not None:
-            so_file = "libnccl.so.2"
+            so_file = (
+                _find_windows_nccl_dll() if sys.platform == "win32" else "libnccl.so.2"
+            )
         elif torch.version.hip is not None:
             so_file = "librccl.so.1"
         else:

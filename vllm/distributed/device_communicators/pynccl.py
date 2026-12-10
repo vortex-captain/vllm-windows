@@ -504,6 +504,34 @@ class PyNcclCommunicator:
             self.recv(output_tensor, root, stream)
         self.nccl.ncclGroupEnd()
 
+    def gather(
+        self,
+        output_list: list[torch.Tensor] | None,
+        input_tensor: torch.Tensor,
+        dst: int = 0,
+        stream=None,
+    ):
+        if self.disabled:
+            return
+        assert input_tensor.device == self.device, (
+            f"this nccl communicator is created to work on {self.device}, "
+            f"but the input tensor is on {input_tensor.device}"
+        )
+        if stream is None:
+            stream = current_stream()
+        input_tensor = input_tensor.contiguous()
+        self.nccl.ncclGroupStart()
+        if self.rank == dst:
+            assert output_list is not None and len(output_list) == self.world_size
+            for src in range(self.world_size):
+                if src == dst:
+                    output_list[src].copy_(input_tensor)
+                else:
+                    self.recv(output_list[src], src, stream)
+        else:
+            self.send(input_tensor, dst, stream)
+        self.nccl.ncclGroupEnd()
+
     def all_to_all_single(
         self,
         output_tensor: torch.Tensor,
