@@ -182,17 +182,21 @@ def _patch_windows_inductor_build_paths() -> None:
     from torch._inductor import cpp_builder
 
     run = cpp_builder.run_compile_cmd
+    if getattr(run, "_vllm_patched", False):
+        return
 
     def run_compile_cmd(cmd_line: str, cwd: str) -> None:
         cache = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
         build_dir = Path(cwd)
         name = build_dir.name.removesuffix("_CxxBuild")
+        obj_path = os.path.join(cwd, f"{name}.obj")
         if (
             not cache
             or name == build_dir.name
             or build_dir.drive.startswith("\\\\")  # Junctions cannot target UNC shares.
             or not build_dir.is_relative_to(cache)
-            or len(str(build_dir / f"{name}.obj").encode("utf-16-le")) < 2 * MAX_PATH
+            # Keep the 12-character headroom used by legacy Windows directory APIs.
+            or len(obj_path.encode("utf-16-le")) < 2 * (MAX_PATH - 12)
         ):
             return run(cmd_line, cwd)
 
@@ -200,19 +204,24 @@ def _patch_windows_inductor_build_paths() -> None:
         # paths to the same working directory and cache, for this command only.
         with tempfile.TemporaryDirectory() as tmp:
             work = os.path.join(tmp, "w")
-            _winapi.CreateJunction(cwd, work)
-            _winapi.CreateJunction(cache, os.path.join(tmp, "c"))
+            _winapi.CreateJunction(os.path.abspath(cwd), work)
+            _winapi.CreateJunction(os.path.abspath(cache), os.path.join(tmp, "c"))
             # CppBuilder emits forward slashes. Only rewrite path arguments,
             # not e.g. a /D definition that embeds a persistent cache path.
-            prefix = re.escape(Path(cache).as_posix().rstrip("/") + "/")
+            # Some callers preserve /./ and repeated slashes; others normalize.
+            prefixes = "|".join(
+                re.escape(p.rstrip("/") + "/")
+                for p in (cache.replace("\\", "/"), Path(cache).as_posix())
+            )
             cmd_line = re.sub(
-                rf'(?<!\S)((?:/F[eoip]|/LIBPATH:)?"?){prefix}',
+                rf'(?<!\S)((?:/F[eoip]|/LIBPATH:)?"?)(?:{prefixes})',
                 r"\g<1>../c/",
                 cmd_line,
                 flags=re.IGNORECASE,
             )
             run(cmd_line, work)
 
+    run_compile_cmd._vllm_patched = True  # type: ignore[attr-defined]
     cpp_builder.run_compile_cmd = run_compile_cmd
 
 
