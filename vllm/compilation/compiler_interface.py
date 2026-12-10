@@ -16,12 +16,16 @@ import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, normalize_value
+from vllm.env_override import _patch_windows_inductor_build_paths
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
 
 _last_inductor_triton_cache_dir: str | None = None
+
+
+_patch_windows_inductor_build_paths()
 
 
 def initialize_inductor_cache(base_cache_dir: str) -> None:

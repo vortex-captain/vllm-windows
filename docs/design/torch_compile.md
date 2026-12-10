@@ -33,6 +33,10 @@ first compilation populates it and later matching specializations reuse it.
 When copying compilation caches, also copy this directory if set. Cold-cache
 tests should set it to a fresh directory.
 
+On Windows, Inductor's native C++ builds use temporary directory junctions so
+MSVC can compile kernels under a deeply nested local cache root. The artifacts stay
+in the configured cache; no global `CL` flags are needed.
+
 By default, the cache saves compiled artifacts as binary files. If you would like to interact with the generated code for debugging purposes, set the field `compile_cache_save_format=unpacked` in the compilation config, or omit this and set the env variable `VLLM_COMPILE_CACHE_SAVE_FORMAT=unpacked`.
 
 ## Dynamic shapes and vllm guard dropping
