@@ -13,6 +13,10 @@
 #include <climits>
 #include <utility>
 
+#ifdef _MSC_VER
+  #include <bit>
+#endif
+
 #include "../torch_utils.h"
 
 namespace vllm {
@@ -935,7 +939,11 @@ ConvMixParams makeParams(
   STD_TORCH_CHECK(stream_width % kVec == 0 && stream_offset % kVec == 0);
   STD_TORCH_CHECK((blockSize & (blockSize - 1)) == 0);
   STD_TORCH_CHECK(cache.size(0) * blockSize <= int64_t(INT32_MAX));
+#ifdef _MSC_VER
+  p.blockShift = std::countr_zero(static_cast<unsigned int>(blockSize));
+#else
   p.blockShift = __builtin_ctz(blockSize);
+#endif
   return p;
 }
 

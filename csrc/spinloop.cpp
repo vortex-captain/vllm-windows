@@ -24,7 +24,7 @@ extern "C" {
     }
     LARGE_INTEGER count;
     QueryPerformanceCounter(&count);
-    tp->tv_sec = (long)(count.QuadPart / freq.QuadPart);
+    tp->tv_sec = (long long)(count.QuadPart / freq.QuadPart);
     tp->tv_nsec = (long)((count.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
     return 0;
   }

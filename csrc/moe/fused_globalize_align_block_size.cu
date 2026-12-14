@@ -25,14 +25,14 @@ namespace vllm {
 namespace moe {
 
 static constexpr int FGAS_THREADS = 256;
-static constexpr long FGAS_SB_MAX_EFFECTIVE_WORK = 4096;
+static constexpr long long FGAS_SB_MAX_EFFECTIVE_WORK = 4096;
 
 // COOP selects the phase barrier: grid.sync() (multi-block) vs __syncthreads().
 // topk / block_size are runtime args: any (topk, block_size) is supported, and
 // the kernel is barrier/memory-bound so the divisions are not on the hot path.
 template <bool COOP>
 __device__ __forceinline__ void fused_gas_body(
-    long* __restrict__ topk_idx, int* __restrict__ sorted_ids,
+    long long* __restrict__ topk_idx, int* __restrict__ sorted_ids,
     int* __restrict__ expert_ids, int* __restrict__ num_tokens_post_pad,
     int* __restrict__ counts, int* __restrict__ scatter_idx, int num_recv,
     int rank_expert_offset, int global_num_experts, int numel,
@@ -125,7 +125,7 @@ __device__ __forceinline__ void fused_gas_body(
 
 template <bool COOP>
 __global__ void fused_gas_kernel(
-    long* __restrict__ topk_idx, const int* __restrict__ psum,
+    long long* __restrict__ topk_idx, const int* __restrict__ psum,
     int* __restrict__ sorted_ids, int* __restrict__ expert_ids,
     int* __restrict__ num_tokens_post_pad, int* __restrict__ counts,
     int* __restrict__ scatter_idx, int P, int rank_expert_offset,
@@ -150,21 +150,22 @@ static int fgas_sm_count() {
   return sm_count;
 }
 
-static int fgas_cooperative_blocks(int bps, long work) {
+static int fgas_cooperative_blocks(int bps, long long work) {
   int max_blocks = bps * fgas_sm_count();
   if (max_blocks < 1) max_blocks = 1;
-  long need = (work + FGAS_THREADS - 1) / FGAS_THREADS;  // no over-launch
+  long long need = (work + FGAS_THREADS - 1) / FGAS_THREADS;  // no over-launch
   if (need < 1) need = 1;
-  return need < (long)max_blocks ? (int)need : max_blocks;
+  return need < (long long)max_blocks ? (int)need : max_blocks;
 }
 
-static void fgas_launch(long* p_topk, const int* p_psum, int* p_sorted,
+static void fgas_launch(long long* p_topk, const int* p_psum, int* p_sorted,
                         int* p_expert, int* p_num, int* p_counts,
                         int* p_scatter, int P, int reo, int gne, int numel,
                         int mntp, int mnmb, int local_e, int topk,
                         int block_size, cudaStream_t stream) {
-  long work = numel > mntp ? numel : mntp;
-  long effective_work = (long)mntp + 2L * numel + (long)mnmb * local_e;
+  long long work = numel > mntp ? numel : mntp;
+  long long effective_work =
+      (long long)mntp + 2LL * numel + (long long)mnmb * local_e;
   // Histogram [local_e] + one scalar (phase-2 padded-run total).
   size_t smem = (size_t)(local_e + 1) * sizeof(int);
 
@@ -242,7 +243,7 @@ void fused_globalize_align_block_size(
   torch::stable::Tensor counts = torch::stable::new_empty(
       topk_idx, {local_num_experts}, torch::headeronly::ScalarType::Int);
 
-  long* p_topk = reinterpret_cast<long*>(topk_idx.mutable_data_ptr());
+  long long* p_topk = reinterpret_cast<long long*>(topk_idx.mutable_data_ptr());
   const int* p_psum = reinterpret_cast<const int*>(psum.const_data_ptr());
   int* p_sorted = reinterpret_cast<int*>(sorted_ids.mutable_data_ptr());
   int* p_expert = reinterpret_cast<int*>(expert_ids.mutable_data_ptr());

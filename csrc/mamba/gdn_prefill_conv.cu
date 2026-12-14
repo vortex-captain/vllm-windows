@@ -66,7 +66,7 @@ struct Ptrs {
   __nv_bfloat16* state;    // (lines, dim, >=3), arbitrary strides
   const int* cache_indices;
   // the layer may hand a (seqs, S) view: read column 0 via the row stride
-  long stride_cache_indices;
+  long long stride_cache_indices;
   const bool* has_init;
   const int* qsl;
   const __nv_bfloat16* a;  // (tokens, HV), row stride arbitrary
@@ -82,12 +82,12 @@ struct Ptrs {
   int num_seqs;
   int search_steps;
   int search_stride;
-  long stride_x_token;
-  long stride_state_seq;
-  long stride_state_dim;
-  long stride_state_token;
-  long stride_a_token;
-  long stride_b_token;
+  long long stride_x_token;
+  long long stride_state_seq;
+  long long stride_state_dim;
+  long long stride_state_token;
+  long long stride_a_token;
+  long long stride_b_token;
   int null_block_id;
   int H, HV;
   bool output_g_exp;
@@ -98,15 +98,15 @@ struct Ptrs {
 __device__ __noinline__ void gbeta_epilogue(
     const __nv_bfloat16* a, const __nv_bfloat16* b, const float* A_log_p,
     const void* dt_bias_p, bool dt_bias_bf16, float* g, float* beta,
-    long stride_a, long stride_b, int HV, bool output_g_exp, float beta_scale,
-    int hv, int row0, int end, int seq_start, int lane) {
+    long long stride_a, long long stride_b, int HV, bool output_g_exp,
+    float beta_scale, int hv, int row0, int end, int seq_start, int lane) {
   const float A_log = A_log_p[hv];
   const float dt_bias =
       dt_bias_bf16 ? __bfloat162float(
                          reinterpret_cast<const __nv_bfloat16*>(dt_bias_p)[hv])
                    : static_cast<const float*>(dt_bias_p)[hv];
   for (int r = row0 + lane; r < end; r += 32) {
-    long tok = seq_start + r;
+    long long tok = seq_start + r;
     float av = __bfloat162float(a[tok * stride_a + hv]);
     float bv = __bfloat162float(b[tok * stride_b + hv]);
     float xg = av + dt_bias;
@@ -120,24 +120,26 @@ __device__ __noinline__ void gbeta_epilogue(
   }
 }
 
-__device__ __noinline__ void state_epilogue(long stride_state_dim,
-                                            long stride_state_token,
+__device__ __noinline__ void state_epilogue(long long stride_state_dim,
+                                            long long stride_state_token,
                                             __nv_bfloat16* state_head, int c0,
                                             int seqlen, bool load_init,
-                                            const char* x_head, long xstep) {
+                                            const char* x_head,
+                                            long long xstep) {
   // Last 3 inputs, with old state shifted in for short sequences. All reads
   // precede the stores.
   auto hist_row = [&](int pos) -> float4 {
     if (pos >= 0)
       return bf16x4_to_f32(
-          *reinterpret_cast<const uint2*>(x_head + (long)pos * xstep));
+          *reinterpret_cast<const uint2*>(x_head + (long long)pos * xstep));
     float4 r = {0.f, 0.f, 0.f, 0.f};
     if (load_init) {
       float* e = &r.x;
 #pragma unroll
       for (int i = 0; i < 4; i++)
-        e[i] = __bfloat162float(state_head[(long)(c0 + i) * stride_state_dim +
-                                           (3 + pos) * stride_state_token]);
+        e[i] =
+            __bfloat162float(state_head[(long long)(c0 + i) * stride_state_dim +
+                                        (3 + pos) * stride_state_token]);
     }
     return r;
   };
@@ -146,7 +148,7 @@ __device__ __noinline__ void state_epilogue(long stride_state_dim,
   float4 n2 = hist_row(seqlen - 1);
 #pragma unroll
   for (int i = 0; i < 4; i++) {
-    __nv_bfloat16* base = state_head + (long)(c0 + i) * stride_state_dim;
+    __nv_bfloat16* base = state_head + (long long)(c0 + i) * stride_state_dim;
     base[0] = __float2bfloat16_rn((&n0.x)[i]);
     base[stride_state_token] = __float2bfloat16_rn((&n1.x)[i]);
     base[2 * stride_state_token] = __float2bfloat16_rn((&n2.x)[i]);
@@ -182,55 +184,57 @@ __global__ void __launch_bounds__(32, 25) gdn_prefill_conv_kernel(Ptrs p) {
   const int seqlen = p.qsl[seq + 1] - seq_start;
   const int row0 = chunk * CHUNK;
   if (row0 >= seqlen) return;  // spare program (also: empty sequences)
-  const int slot = p.cache_indices[(long)seq * p.stride_cache_indices];
+  const int slot = p.cache_indices[(long long)seq * p.stride_cache_indices];
   if (p.null_block_id >= 0 && slot == p.null_block_id) return;
   const bool load_init = p.has_init[seq];
   const int end = min(seqlen, row0 + CHUNK);
 
   const int c0 = head * D + lane * 4;  // first of this thread's 4 channels
-  const __nv_bfloat16* x_head = p.x + (long)seq_start * p.stride_x_token + c0;
+  const __nv_bfloat16* x_head =
+      p.x + (long long)seq_start * p.stride_x_token + c0;
   __nv_bfloat16* out_head;
   int out_stride;
   if (head < p.H) {
-    out_head = p.q + (long)seq_start * (p.H * D) + c0;
+    out_head = p.q + (long long)seq_start * (p.H * D) + c0;
     out_stride = p.H * D;
   } else if (head < 2 * p.H) {
-    out_head = p.k + (long)seq_start * (p.H * D) + c0 - p.H * D;
+    out_head = p.k + (long long)seq_start * (p.H * D) + c0 - p.H * D;
     out_stride = p.H * D;
   } else {
-    out_head = p.v + (long)seq_start * (p.HV * D) + c0 - 2 * p.H * D;
+    out_head = p.v + (long long)seq_start * (p.HV * D) + c0 - 2 * p.H * D;
     out_stride = p.HV * D;
   }
-  const long xstep = p.stride_x_token * 2;
-  const long ostep = (long)out_stride * 2;
+  const long long xstep = p.stride_x_token * 2;
+  const long long ostep = (long long)out_stride * 2;
   const char* x_base = reinterpret_cast<const char*>(x_head);
-  const char* x_pf = x_base + (long)(row0 + PF) * xstep;
-  const char* x_pf_end = x_base + (long)end * xstep;
-  char* o_cur = reinterpret_cast<char*>(out_head) + (long)row0 * ostep;
+  const char* x_pf = x_base + (long long)(row0 + PF) * xstep;
+  const char* x_pf_end = x_base + (long long)end * xstep;
+  char* o_cur = reinterpret_cast<char*>(out_head) + (long long)row0 * ostep;
 
   // 4 channels x 4 taps, as fp32 pairs.
   float2 wt[4][2];  // [tap][channel pair]
 #pragma unroll
   for (int pr = 0; pr < 2; pr++) {
-    const __nv_bfloat16* wrow = p.w + (long)(c0 + 2 * pr) * 4;
+    const __nv_bfloat16* wrow = p.w + (long long)(c0 + 2 * pr) * 4;
 #pragma unroll
     for (int j = 0; j < 4; j++)
       wt[j][pr] = {__bfloat162float(wrow[j]), __bfloat162float(wrow[4 + j])};
   }
 
   // Input row `pos` of the sequence; before it, the conv state (or zero).
-  __nv_bfloat16* state_head = p.state + (long)slot * p.stride_state_seq;
+  __nv_bfloat16* state_head = p.state + (long long)slot * p.stride_state_seq;
   auto hist_row = [&](int pos) -> float4 {
     if (pos >= 0)
       return bf16x4_to_f32(
-          *reinterpret_cast<const uint2*>(x_base + (long)pos * xstep));
+          *reinterpret_cast<const uint2*>(x_base + (long long)pos * xstep));
     float4 r = {0.f, 0.f, 0.f, 0.f};
     if (load_init) {
       float* e = &r.x;
 #pragma unroll
       for (int i = 0; i < 4; i++)
-        e[i] = __bfloat162float(state_head[(long)(c0 + i) * p.stride_state_dim +
-                                           (3 + pos) * p.stride_state_token]);
+        e[i] = __bfloat162float(
+            state_head[(long long)(c0 + i) * p.stride_state_dim +
+                       (3 + pos) * p.stride_state_token]);
     }
     return r;
   };
@@ -252,7 +256,7 @@ __global__ void __launch_bounds__(32, 25) gdn_prefill_conv_kernel(Ptrs p) {
   uint2 pf[PF];
 #pragma unroll
   for (int j = 0; j < PF; j++) {
-    const char* addr = x_base + (long)(row0 + j) * xstep;
+    const char* addr = x_base + (long long)(row0 + j) * xstep;
     pf[j] = (addr < x_pf_end) ? *reinterpret_cast<const uint2*>(addr)
                               : uint2{0u, 0u};
   }

@@ -2332,13 +2332,15 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
     assert config.parallel_config.all2all_backend == "passthrough"
 
 
-def test_dp_group_uses_configured_timeout_without_current_config(monkeypatch):
+def test_dp_group_uses_configured_timeout_without_current_config(monkeypatch, tmp_path):
     monkeypatch.setattr(vllm_config_module, "_current_vllm_config", None)
     config = ParallelConfig(cpu_distributed_timeout_seconds=30)
     with (
         patch(
             "vllm.distributed.utils.rendezvous",
-            return_value=iter([(torch.distributed.HashStore(), 0, 1)]),
+            return_value=iter(
+                [(torch.distributed.FileStore(str(tmp_path / "store"), 1), 0, 1)]
+            ),
         ),
         patch("vllm.distributed.utils.init_gloo_process_group") as init_group,
     ):

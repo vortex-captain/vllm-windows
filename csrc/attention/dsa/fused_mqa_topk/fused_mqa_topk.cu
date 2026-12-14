@@ -82,7 +82,8 @@ int sm_count(int device) {
 // (csrc/jit_kernels/impls/runtime_utils.hpp at 88965b078186)
 CUtensorMap make_2d(void* ptr, CUtensorMapDataType dt, int elem_size,
                     int gmem_inner, int gmem_outer, int smem_inner,
-                    int smem_outer, long gmem_outer_stride, int swizzle_mode) {
+                    int smem_outer, long long gmem_outer_stride,
+                    int swizzle_mode) {
   if (swizzle_mode != 0) smem_inner = swizzle_mode / elem_size;
   CUtensorMap tm;
   const cuuint64_t gdims[2] = {(cuuint64_t)gmem_inner, (cuuint64_t)gmem_outer};

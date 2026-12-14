@@ -25,8 +25,8 @@ namespace {
 
 constexpr int UMMA_K = 16;
 
-constexpr long kEvictNormal = 0x1000000000000000L;
-constexpr long kEvictFirst = 0x12F0000000000000L;
+constexpr long long kEvictNormal = 0x1000000000000000LL;
+constexpr long long kEvictFirst = 0x12F0000000000000LL;
 
 // ---- PTX wrappers; kCtas fills cta_group::%N through an "n" operand ----
 
@@ -151,7 +151,7 @@ __device__ __forceinline__ void tmem_free(int tmem_addr, int cols) {
 template <int kCtas>
 __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* tm,
                                             int c0, int c1, uint64_t* bar,
-                                            long hint, int issue) {
+                                            long long hint, int issue) {
   asm volatile(
       "{\n"
       ".reg .pred q;\n"
@@ -168,8 +168,8 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* tm,
 
 // K-major 128B-swizzle SMEM descriptor (SBO = 8*128B, LBO = 0, version = 1).
 // Only the low word depends on the address, so the math stays 32-bit.
-__device__ __forceinline__ long make_sw128_desc(int addr) {
-  constexpr long kHi = ((8 * 128) >> 4) | (1 << 14) | (2 << 29);
+__device__ __forceinline__ long long make_sw128_desc(int addr) {
+  constexpr long long kHi = ((8 * 128) >> 4) | (1 << 14) | (2 << 29);
   return (kHi << 32) | uint32_t(addr >> 4);  // zero-extend into the high word
 }
 
@@ -179,8 +179,9 @@ constexpr int make_bf16_idesc(int mma_m, int mma_n) {
 }
 
 template <int kCtas>
-__device__ __forceinline__ void tcgen05_mma(int tmem, long ad, long bd,
-                                            int idesc, int accum, int issue) {
+__device__ __forceinline__ void tcgen05_mma(int tmem, long long ad,
+                                            long long bd, int idesc, int accum,
+                                            int issue) {
   asm volatile(
       "{\n"
       ".reg .pred p, q;\n"
@@ -522,7 +523,7 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
       const int row0 = is_x ? m0 : nt * BN + cta_m_rank * kBRows;
       // xn stays in L2 (EVICT_NORMAL) when it fits, for the other N tiles.
       const bool keep_x = xn_fits_l2 && nt != 0;
-      const long hint = (is_x && !keep_x) ? kEvictFirst : kEvictNormal;
+      const long long hint = (is_x && !keep_x) ? kEvictFirst : kEvictNormal;
       for (int kb = 0; kb < k_blocks; ++kb) {
         mbarrier_wait(&sm.tma_empty[stage], phase ^ 1);
         __syncwarp();  // lanes leave the wait together (the elect is hoisted)
