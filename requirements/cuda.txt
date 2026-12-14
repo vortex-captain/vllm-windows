@@ -14,8 +14,10 @@ torchvision==0.26.0+cu130; sys_platform == "win32" and platform_machine != "ARM6
 torchcodec >= 0.16; platform_system != "Windows" or (platform_machine != "ARM64" and platform_machine != "arm64")
 PyNvVideoCodec>=2.2.4; platform_system != "Windows" or (platform_machine != "ARM64" and platform_machine != "arm64")
 flashinfer-python==0.7.6.post1
-apache-tvm-ffi==0.1.11; platform_system != "Windows" or (platform_machine != "ARM64" and platform_machine != "arm64")
-tilelang==0.1.12
+apache-tvm-ffi==0.1.11; platform_system != "Windows" or (platform_machine != "ARM64" and platform_machine != "arm64" and platform_machine != "AMD64" and platform_machine != "amd64" and platform_machine != "x86_64")
+tilelang==0.1.12; platform_system != "Windows" or (platform_machine != "AMD64" and platform_machine != "amd64" and platform_machine != "x86_64")
+apache-tvm-ffi==0.1.12; platform_system == "Windows" and (platform_machine == "AMD64" or platform_machine == "amd64" or platform_machine == "x86_64")
+tilelang==0.1.16; platform_system == "Windows" and (platform_machine == "AMD64" or platform_machine == "amd64" or platform_machine == "x86_64")
 # >=1.31.0 keeps execution plans alive for the CUDA graphs recorded from them
 # (NVIDIA/cudnn-frontend#1195); older versions can replay an unloaded kernel.
 nvidia-cudnn-frontend>=1.33.0
