@@ -4,6 +4,7 @@
 the next stage (NCCL, or an alternative selected by `VLLM_PP_TRANSPORT`), and the
 last stage's per-step broadcasts to the earlier stages."""
 
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -207,6 +208,36 @@ class NcclBroadcast(PPBroadcast):
         for t in out.values():
             torch.distributed.broadcast(t, src=self.src, group=self.group)
         return out
+
+
+if sys.platform == "win32":
+    if TYPE_CHECKING:
+        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+    class WindowsNcclBroadcast(NcclBroadcast):
+        def __init__(
+            self,
+            group: torch.distributed.ProcessGroup,
+            src: int,
+            specs: dict[str, BroadcastSpec],
+            device: torch.device,
+            pynccl: "PyNcclCommunicator",
+        ) -> None:
+            super().__init__(group, src, specs, device)
+            self.pynccl = pynccl
+            self.local_src = torch.distributed.get_group_rank(group, src)
+
+        def send(self, tensors: dict[str, torch.Tensor]) -> None:
+            for tensor in tensors.values():
+                self.pynccl.broadcast_tensor(tensor, self.local_src)
+
+        def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
+            out = {
+                k: torch.empty(shape, dtype=self.dtypes[k], device=self.device)
+                for k, shape in shapes.items()
+            }
+            self.send(out)
+            return out
 
 
 def create_pp_transport(

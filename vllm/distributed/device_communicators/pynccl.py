@@ -89,6 +89,19 @@ def register_nccl_symmetric_ops(pynccl_comm):
     )
 
 
+if sys.platform == "win32":
+
+    class _P2PHandle:
+        def __init__(self, event: torch.cuda.Event):
+            self.event = event
+
+        def is_completed(self) -> bool:
+            return self.event.query()
+
+        def wait(self) -> None:
+            self.event.wait()
+
+
 class PyNcclCommunicator:
     # None for communicators built via `from_unique_id_bytes` (no process group).
     group: ProcessGroup | StatelessProcessGroup | None
@@ -179,6 +192,8 @@ class PyNcclCommunicator:
         # nccl communicator and stream will use this device
         # Streams with their own communicator; the others use self.comm.
         self._stream_comms: dict[int, PyNcclCommunicator] = {}
+        if sys.platform == "win32":
+            self._p2p_stream: torch.cuda.Stream | None = None
         with torch.accelerator.device_index(device.index):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank
@@ -674,6 +689,41 @@ class PyNcclCommunicator:
             return
         comm, nccl_stream = self._resolve_stream(stream)
         self._recv(tensor, src, comm, nccl_stream)
+
+    if sys.platform == "win32":
+
+        def _async_p2p(
+            self, tensor: torch.Tensor, peer: int, *, send: bool
+        ) -> _P2PHandle:
+            if self._p2p_stream is None:
+                self._p2p_stream = torch.cuda.Stream(device=self.device)
+            stream = self._p2p_stream
+            stream.wait_stream(torch.cuda.current_stream(self.device))
+            tensor.record_stream(stream)
+            # Tensor dictionaries carry the dtype separately. Transfer bytes even
+            # for dtypes without an NCCL equivalent, including bool and int16.
+            with torch.cuda.stream(stream):
+                buf = tensor.contiguous()
+                data = buf.unsqueeze(-1).view(torch.uint8)
+                if send:
+                    self.send(data, peer, stream)
+                else:
+                    self.recv(data, peer, stream)
+                    if buf is not tensor:
+                        tensor.copy_(buf)
+                return _P2PHandle(stream.record_event())
+
+        def isend(self, tensor: torch.Tensor, dst: int) -> _P2PHandle:
+            return self._async_p2p(tensor, dst, send=True)
+
+        def irecv(self, tensor: torch.Tensor, src: int) -> _P2PHandle:
+            return self._async_p2p(tensor, src, send=False)
+
+        def broadcast_tensor(self, tensor: torch.Tensor, src: int) -> None:
+            buf = tensor.contiguous()
+            self.broadcast(buf.unsqueeze(-1).view(torch.uint8), src)
+            if self.rank != src and buf is not tensor:
+                tensor.copy_(buf)
 
     def broadcast(
         self, tensor: torch.Tensor, src: int, stream: torch.Stream | None = None

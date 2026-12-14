@@ -425,6 +425,16 @@ direct_register_custom_op(
 )
 
 
+if sys.platform == "win32":
+    if TYPE_CHECKING:
+        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+    def get_windows_pynccl(group: "GroupCoordinator") -> "PyNcclCommunicator | None":
+        device_comm = getattr(group, "device_communicator", None)
+        comm = getattr(device_comm, "pynccl_comm", None)
+        return comm if comm is not None and not comm.disabled else None
+
+
 class GroupCoordinator:
     """PyTorch ProcessGroup wrapper for a group of processes.
     PyTorch ProcessGroup is bound to one specific communication backend,
@@ -870,6 +880,11 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
         # Broadcast.
+        if sys.platform == "win32" and input_.is_cuda:
+            comm = get_windows_pynccl(self)
+            if comm is not None:
+                comm.broadcast_tensor(input_, src)
+                return input_
         torch.distributed.broadcast(
             input_, src=self.ranks[src], group=self.device_group
         )
@@ -1022,6 +1037,8 @@ class GroupCoordinator:
 
         group = self.device_group
         metadata_group = self.cpu_group
+        if sys.platform == "win32":
+            comm = get_windows_pynccl(self)
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         rank_in_group = self.rank_in_group
@@ -1039,6 +1056,9 @@ class GroupCoordinator:
             for tensor in tensor_list:
                 if tensor.numel() == 0:
                     # Skip broadcasting empty tensors.
+                    continue
+                if sys.platform == "win32" and comm is not None and tensor.is_cuda:
+                    comm.broadcast_tensor(tensor, src)
                     continue
                 if tensor.is_cpu:
                     # use metadata_group for CPU tensors
@@ -1065,6 +1085,10 @@ class GroupCoordinator:
                     )
                     if tensor.numel() == 0:
                         # Skip broadcasting empty tensors.
+                        tensor_dict[key] = tensor
+                        continue
+                    if sys.platform == "win32" and comm is not None and tensor.is_cuda:
+                        comm.broadcast_tensor(tensor, src)
                         tensor_dict[key] = tensor
                         continue
                     if tensor.is_cpu:
@@ -1232,6 +1256,8 @@ class GroupCoordinator:
         self._reap_completed_isends()
         handles: list[Handle] = [self.isend_object(metadata_list, dst=dst)]
 
+        if sys.platform == "win32":
+            comm = get_windows_pynccl(self)
         sent_tensors: list[torch.Tensor] = []
         for key, tensor in zip(tensor_keys, tensor_list):
             if tensor.numel() == 0:
@@ -1242,12 +1268,15 @@ class GroupCoordinator:
             ):
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            handle = torch.distributed.isend(
-                tensor, dst=self.ranks[dst], group=comm_group
-            )
-            if tensor.is_cuda:
-                tensor.record_stream(torch.cuda.current_stream(tensor.device))
+            if sys.platform == "win32" and comm is not None and tensor.is_cuda:
+                handle = comm.isend(tensor, dst)
+            else:
+                comm_group = metadata_group if tensor.is_cpu else group
+                handle = torch.distributed.isend(
+                    tensor, dst=self.ranks[dst], group=comm_group
+                )
+                if tensor.is_cuda:
+                    tensor.record_stream(torch.cuda.current_stream(tensor.device))
             handles.append(handle)
             sent_tensors.append(tensor)
 
@@ -1336,6 +1365,8 @@ class GroupCoordinator:
         metadata_group = self.cpu_group
 
         recv_metadata_list = self.recv_object(src=src)
+        if sys.platform == "win32":
+            comm = get_windows_pynccl(self)
         tensor_dict: dict[str, Any] = {}
         handles: list[Handle] = []
         postprocess: list[Callable[[], None]] = []
@@ -1356,10 +1387,17 @@ class GroupCoordinator:
                     slice_tensor = full_tensor.reshape(all_gather_size, -1)[
                         all_gather_rank
                     ]
-                    comm_group = metadata_group if slice_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        slice_tensor, src=self.ranks[src], group=comm_group
-                    )
+                    if (
+                        sys.platform == "win32"
+                        and comm is not None
+                        and slice_tensor.is_cuda
+                    ):
+                        handle = comm.irecv(slice_tensor, src)
+                    else:
+                        comm_group = metadata_group if slice_tensor.is_cpu else group
+                        handle = torch.distributed.irecv(
+                            slice_tensor, src=self.ranks[src], group=comm_group
+                        )
                     handles.append(handle)
 
                     def _postprocess(
@@ -1376,10 +1414,17 @@ class GroupCoordinator:
                     postprocess.append(_postprocess)
                     tensor_dict[key] = slice_tensor
                 else:
-                    comm_group = metadata_group if full_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        full_tensor, src=self.ranks[src], group=comm_group
-                    )
+                    if (
+                        sys.platform == "win32"
+                        and comm is not None
+                        and full_tensor.is_cuda
+                    ):
+                        handle = comm.irecv(full_tensor, src)
+                    else:
+                        comm_group = metadata_group if full_tensor.is_cpu else group
+                        handle = torch.distributed.irecv(
+                            full_tensor, src=self.ranks[src], group=comm_group
+                        )
                     handles.append(handle)
                     tensor_dict[key] = full_tensor
             else:

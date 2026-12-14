@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pipeline Parallelism utils for V2 Model Runner."""
 
+import sys
 from collections import deque
 from dataclasses import dataclass
 from typing import cast
@@ -17,6 +18,10 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+if sys.platform == "win32":
+    from vllm.distributed.parallel_state import get_windows_pynccl
+    from vllm.distributed.pp_transport import WindowsNcclBroadcast
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -129,11 +134,24 @@ class PPHandler:
             self.broadcast_specs["drafts"] = {
                 "drafts": (torch.int64, n * num_speculative_steps)
             }
-        group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
-        self.broadcasts: dict[str, PPBroadcast] = {
-            name: NcclBroadcast(group, self.last_rank, specs, device)
-            for name, specs in self.broadcast_specs.items()
-        }
+        if (
+            sys.platform == "win32"
+            and device.type == "cuda"
+            and (pynccl := get_windows_pynccl(get_pp_group())) is not None
+        ):
+            # Token broadcasts must not queue behind activation P2P on the PP comm.
+            pynccl.bind_stream(self.broadcast_stream)
+            group = get_pp_group().device_group
+            self.broadcasts = {
+                name: WindowsNcclBroadcast(group, self.last_rank, specs, device, pynccl)
+                for name, specs in self.broadcast_specs.items()
+            }
+        else:
+            group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
+            self.broadcasts: dict[str, PPBroadcast] = {
+                name: NcclBroadcast(group, self.last_rank, specs, device)
+                for name, specs in self.broadcast_specs.items()
+            }
         # Whether sampled tokens were broadcast this step.
         self.sampled_tokens_broadcast = False
         # Aux hidden states taken by earlier stages, and by this non-last stage.
