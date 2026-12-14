@@ -434,6 +434,41 @@ if sys.platform == "win32":
         comm = getattr(device_comm, "pynccl_comm", None)
         return comm if comm is not None and not comm.disabled else None
 
+    def _check_windows_nccl(world: "GroupCoordinator") -> None:
+        global _WORLD, _NODE_COUNT
+        if world.world_size == 1 or world.device.type != "cuda":
+            return
+
+        # Agree before any rank enters the PyNCCL unique-ID broadcast.
+        disabled = envs.VLLM_DISABLE_PYNCCL
+        error = None
+        if not disabled:
+            try:
+                from vllm.distributed.device_communicators.pynccl_wrapper import (
+                    NCCLLibrary,
+                )
+
+                NCCLLibrary()
+            except Exception as exc:
+                error = exc
+        status = torch.tensor(
+            [int(disabled), int(error is not None)], device="cpu", dtype=torch.int32
+        )
+        world.cpu_all_reduce_(status)
+        opted_out, failed = status.tolist()
+        if not failed and opted_out in (0, world.world_size):
+            return
+        _WORLD = None
+        _NODE_COUNT = None
+        world.destroy()
+        if failed:
+            raise RuntimeError(
+                f"Windows NCCL requested but {failed} of {world.world_size} ranks "
+                "could not load NCCL. Check nccl.dll and VLLM_NCCL_SO_PATH. "
+                "Refusing to fall back to Gloo for CUDA tensors."
+            ) from error
+        raise RuntimeError("Set VLLM_DISABLE_PYNCCL consistently on all ranks.")
+
 
 class GroupCoordinator:
     """PyTorch ProcessGroup wrapper for a group of processes.
@@ -1939,6 +1974,11 @@ def init_distributed_environment(
     backend: str = "nccl",
     timeout: timedelta | None = None,
 ):
+    if sys.platform == "win32":
+        requested_nccl = any(
+            part.strip() in ("nccl", "cuda:nccl")
+            for part in str(backend).lower().split(",")
+        )
     logger.debug(
         "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
         world_size,
@@ -2115,10 +2155,14 @@ def init_distributed_environment(
     global _WORLD, _NODE_COUNT, _INNER_DP_WORLD
     if enable_elastic_ep:
         _init_elastic_ep_world(config, local_rank, backend, rank, world_size)
+        if sys.platform == "win32" and requested_nccl:
+            _check_windows_nccl(get_world_group())
         return
     if _WORLD is None:
         ranks = list(range(torch.distributed.get_world_size()))
         _WORLD = init_world_group(ranks, local_rank, backend)
+        if sys.platform == "win32" and requested_nccl:
+            _check_windows_nccl(_WORLD)
         if config is not None and config.parallel_config.nnodes > 1:
             _NODE_COUNT = config.parallel_config.nnodes
         else:
