@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 import tempfile
 from unittest.mock import Mock
 
@@ -408,6 +409,10 @@ class TestKvCacheScaleMapper:
         )
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Checkpoint page-cache eviction is Linux-only",
+)
 @pytest.mark.parametrize("fails", [False, True])
 def test_drop_checkpoint_cache_releases_local_weight_files(
     tmp_path, monkeypatch, fails
