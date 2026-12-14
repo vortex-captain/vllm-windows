@@ -536,11 +536,15 @@ class PyNcclCommunicator:
             )
             if stream is None:
                 stream = current_stream()
-            input_tensor = input_tensor.contiguous()
+            if self.rank != dst:
+                input_tensor = input_tensor.contiguous()
             self.nccl.ncclGroupStart()
             if self.rank == dst:
                 assert output_list is not None and len(output_list) == self.world_size
                 for src in range(self.world_size):
+                    assert output_list[src].is_contiguous(), (
+                        "output tensors for pyNccl gather must be contiguous"
+                    )
                     if src == dst:
                         output_list[src].copy_(input_tensor)
                     else:

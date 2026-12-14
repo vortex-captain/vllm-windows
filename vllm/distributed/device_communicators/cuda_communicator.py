@@ -883,7 +883,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self, input_: torch.Tensor, dst: int = 0, dim: int = -1
         ) -> torch.Tensor | None:
             pynccl_comm = self.pynccl_comm
-            if pynccl_comm is None or pynccl_comm.disabled or not input_.is_cuda:
+            if (
+                pynccl_comm is None
+                or pynccl_comm.disabled
+                or not input_.is_cuda
+                or current_platform.is_rocm()
+            ):
                 return super().gather(input_, dst=dst, dim=dim)
 
             world_size = self.world_size
@@ -894,7 +899,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 dim += input_.dim()
 
             if self.rank_in_group == dst:
-                gather_list = [torch.empty_like(input_) for _ in range(world_size)]
+                gather_list = [
+                    torch.empty_like(input_, memory_format=torch.contiguous_format)
+                    for _ in range(world_size)
+                ]
             else:
                 gather_list = None
             pynccl_comm.gather(gather_list, input_, dst=dst)
