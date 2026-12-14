@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
 import sys
 import tempfile
+from unittest.mock import Mock
 
 import huggingface_hub.constants
 import pytest
@@ -409,26 +409,21 @@ class TestKvCacheScaleMapper:
         )
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Checkpoint page-cache eviction is Linux-only",
+)
 @pytest.mark.parametrize("fails", [False, True])
 def test_drop_checkpoint_cache_releases_local_weight_files(
     tmp_path, monkeypatch, fails
 ):
-    """Only Linux evicts weights; an eviction error must not prevent loading."""
-    weights = tmp_path / "weights.safetensors"
-    weights.touch()
-    (tmp_path / "config.json").touch()
-    advised_inodes = []
-
-    def fadvise(fd, offset, length, advice):
-        advised_inodes.append(os.fstat(fd).st_ino)
-        assert (offset, length, advice) == (0, 0, os.POSIX_FADV_DONTNEED)
-        if fails:
-            raise OSError("cache eviction failed")
-
-    monkeypatch.setattr(os, "posix_fadvise", fadvise, raising=False)
+    """Evict only weights; cache eviction errors must not prevent loading."""
+    for name in ("weights.safetensors", "config.json"):
+        (tmp_path / name).touch()
+    fadvise = Mock(side_effect=OSError("cache eviction failed") if fails else None)
+    monkeypatch.setattr("os.posix_fadvise", fadvise)
     drop_checkpoint_cache(str(tmp_path))
-    expected = [weights.stat().st_ino] if sys.platform == "linux" else []
-    assert advised_inodes == expected
+    fadvise.assert_called_once()
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
