@@ -1921,6 +1921,10 @@ class MLADCPManager:
                 "Using direct symmetric-memory DCP chunked-context KV gather for MLA."
             )
             self._kv_gather = direct_workspace.gather
+        elif sys.platform == "win32" and workspace.is_cuda:
+            self._kv_gather = functools.partial(
+                communication_op.all_gather_into_tensor, group=self.group
+            )
         else:
             self._kv_gather = functools.partial(
                 torch.distributed.all_gather_into_tensor,
