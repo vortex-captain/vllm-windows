@@ -2716,6 +2716,8 @@ def in_the_same_node_as(
 
     magic_message = b"magic_message"
     shm = None
+    # Windows destroys the mapping when the last handle closes.
+    defer_close = sys.platform == "win32" and rank == source_rank
 
     try:
         with contextlib.suppress(OSError):
@@ -2755,13 +2757,17 @@ def in_the_same_node_as(
     except Exception as e:
         logger.error("Error ignored in is_in_the_same_node: %s", e)
     finally:
-        if shm:
+        if shm and not defer_close:
             shm.close()
 
-    if isinstance(pg, ProcessGroup):
-        torch.distributed.barrier(group=pg)
-    else:
-        pg.barrier()
+    try:
+        if isinstance(pg, ProcessGroup):
+            torch.distributed.barrier(group=pg)
+        else:
+            pg.barrier()
+    finally:
+        if defer_close and shm:
+            shm.close()
 
     # clean up the shared memory segment
     with contextlib.suppress(OSError):
