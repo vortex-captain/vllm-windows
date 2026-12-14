@@ -19,6 +19,11 @@
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 
 #include "cutlass/util/packed_stride.hpp"
+// PyTorch's win32-headers.h (pulled in above) does `#undef NAN`, which breaks
+// CUTLASS's tensor_fill.h included by mixed_dtype_utils.hpp.
+#ifndef NAN
+#define NAN std::numeric_limits<float>::quiet_NaN()
+#endif
 #include "cutlass/util/mixed_dtype_utils.hpp"
 
 #include "cutlass_extensions/common.hpp"
