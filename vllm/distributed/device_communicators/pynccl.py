@@ -526,7 +526,7 @@ class PyNcclCommunicator:
             output_list: list[torch.Tensor] | None,
             input_tensor: torch.Tensor,
             dst: int = 0,
-            stream=None,
+            stream: torch.Stream | None = None,
         ):
             if self.disabled:
                 return
@@ -534,24 +534,24 @@ class PyNcclCommunicator:
                 f"this nccl communicator is created to work on {self.device}, "
                 f"but the input tensor is on {input_tensor.device}"
             )
-            if stream is None:
-                stream = current_stream()
-            if self.rank != dst:
-                input_tensor = input_tensor.contiguous()
-            self.nccl.ncclGroupStart()
+            comm, nccl_stream = self._resolve_stream(stream)
             if self.rank == dst:
                 assert output_list is not None and len(output_list) == self.world_size
+                assert all(t.is_contiguous() for t in output_list), (
+                    "output tensors for pyNccl gather must be contiguous"
+                )
+                self.nccl.ncclGroupStart()
                 for src in range(self.world_size):
-                    assert output_list[src].is_contiguous(), (
-                        "output tensors for pyNccl gather must be contiguous"
-                    )
                     if src == dst:
                         output_list[src].copy_(input_tensor)
                     else:
-                        self.recv(output_list[src], src, stream)
+                        self._recv(output_list[src], src, comm, nccl_stream)
+                self.nccl.ncclGroupEnd()
             else:
-                self.send(input_tensor, dst, stream)
-            self.nccl.ncclGroupEnd()
+                input_tensor = input_tensor.contiguous()
+                self.nccl.ncclGroupStart()
+                self._send(input_tensor, dst, comm, nccl_stream)
+                self.nccl.ncclGroupEnd()
 
     def all_to_all_single(
         self,

@@ -883,12 +883,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self, input_: torch.Tensor, dst: int = 0, dim: int = -1
         ) -> torch.Tensor | None:
             pynccl_comm = self.pynccl_comm
-            if (
-                pynccl_comm is None
-                or pynccl_comm.disabled
-                or not input_.is_cuda
-                or current_platform.is_rocm()
-            ):
+            if pynccl_comm is None or pynccl_comm.disabled or not input_.is_cuda:
                 return super().gather(input_, dst=dst, dim=dim)
 
             world_size = self.world_size
