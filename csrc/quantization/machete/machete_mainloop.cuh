@@ -114,18 +114,10 @@ struct MacheteCollectiveMma {
       cute::is_same_v<KernelScheduleType, KernelTmaWarpSpecializedCooperative>,
       Layout<Shape<_2, _1, _1>>, Layout<Shape<_1, _1, _1>>>;
 
-#if defined(_WIN32) && defined(_M_X64) && !defined(_M_ARM64EC)
-  // NVCC 13.0 can substitute a layout for the deduced MMA type in host code.
-  using MmaOp = decltype(cute::GMMA::rs_op_selector<
-      ElementMma, ElementMma, ElementAccumulator, TileShape_MNK, GMMA::Major::K,
-      GmmaMajorB>());
-  using TiledMma = cute::TiledMMA<cute::MMA_Atom<MmaOp>, AtomLayoutMNK>;
-#else
   using TiledMma = decltype(cute::make_tiled_mma(
       cute::GMMA::rs_op_selector<ElementMma, ElementMma, ElementAccumulator,
                                  TileShape_MNK, GMMA::Major::K, GmmaMajorB>(),
       AtomLayoutMNK{}));
-#endif
 
  private:
   //
