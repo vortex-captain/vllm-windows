@@ -25,6 +25,7 @@
 import ctypes
 import functools
 import platform
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -110,12 +111,16 @@ class ncclDataTypeEnum:
     ncclDouble = 8
     ncclBfloat16 = 9
     ncclFloat8e4m3 = 10
-    ncclNumTypes = 11
+    if sys.platform == "win32":
+        ncclFloat8e5m2 = 11
+        ncclNumTypes = 12
+    else:
+        ncclNumTypes = 11
 
     @classmethod
     @functools.lru_cache(maxsize=1)
     def _torch_to_nccl_map(cls) -> dict[torch.dtype, int]:
-        return {
+        mapping = {
             torch.int8: cls.ncclInt8,
             torch.uint8: cls.ncclUint8,
             torch.int32: cls.ncclInt32,
@@ -126,6 +131,18 @@ class ncclDataTypeEnum:
             torch.bfloat16: cls.ncclBfloat16,
             current_platform.fp8_dtype(): cls.ncclFloat8e4m3,
         }
+        if sys.platform == "win32":
+            mapping.update(
+                {
+                    torch.bool: cls.ncclUint8,
+                    torch.float8_e5m2: cls.ncclFloat8e5m2,
+                    torch.float8_e4m3fnuz: cls.ncclUint8,
+                    torch.float8_e5m2fnuz: cls.ncclUint8,
+                }
+            )
+            if hasattr(torch, "float4_e2m1fn_x2"):
+                mapping[torch.float4_e2m1fn_x2] = cls.ncclUint8
+        return mapping
 
     @classmethod
     def supports_torch_dtype(cls, dtype: torch.dtype) -> bool:
@@ -140,6 +157,8 @@ class ncclDataTypeEnum:
         nccl_dtype = cls.try_from_torch(dtype)
         if nccl_dtype is not None:
             return nccl_dtype
+        if sys.platform == "win32":
+            raise ValueError(f"Unsupported dtype {dtype} for NCCL")
         raise ValueError(
             f"Unsupported dtype {dtype}: should be one of "
             f"int8, uint8, int32, int64, float16, float32, float64, bfloat16,"
@@ -374,6 +393,22 @@ class NCCLLibrary:
     # class attribute to store the mapping from library path
     #  to the corresponding dictionary
     path_to_dict_mapping: dict[str, dict[str, Any]] = {}
+
+    if sys.platform == "win32":
+        exported_functions.append(
+            Function(
+                "ncclCommGetAsyncError",
+                ncclResult_t,
+                [ncclComm_t, ctypes.POINTER(ncclResult_t)],
+            )
+        )
+
+        def check_async_error(self, comm: ncclComm_t) -> None:
+            error = ncclResult_t()
+            self.NCCL_CHECK(
+                self._funcs["ncclCommGetAsyncError"](comm, ctypes.byref(error))
+            )
+            self.NCCL_CHECK(error.value)
 
     def __init__(self, so_file: str | None = None):
         so_file = so_file or find_nccl_library()

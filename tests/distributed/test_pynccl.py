@@ -317,13 +317,21 @@ if sys.platform == "win32":
         try:
             # Only rank 1 sends rows. A rank with zero input still receives.
             rank = comm.rank
-            sent = torch.arange(8 * rank, device=world.device).view(-1, 4).short()
+            sent = torch.arange(8 * rank, device=world.device).view(-1, 4).int()
             received = sent.new_empty((1, 4))
             with pytest.raises(ValueError, match="splits"):
                 comm.all_to_all_single(received, sent, [0, 1], [rank])
+            with pytest.raises(ValueError, match="int16"):
+                comm.all_to_all_single(
+                    received.short(), sent.short(), [0, 1], [rank, rank]
+                )
             comm.all_to_all_single(received, sent, [0, 1], [rank, rank])
-            expected = torch.arange(4, device=world.device).short() + rank * 4
+            expected = torch.arange(4, device=world.device).int() + rank * 4
             assert torch.equal(received[0], expected)
+
+            reshaped = sent.new_empty((2, 2))
+            comm.all_to_all_single(reshaped, sent, [0, 2], [rank, rank])
+            assert torch.equal(reshaped.flatten(), expected)
 
             mask = received.remainder(3).bool()
             outputs = [torch.empty_like(mask) for _ in range(2)] if rank == 0 else None
@@ -331,6 +339,21 @@ if sys.platform == "win32":
             if outputs is not None:
                 values = torch.arange(8, device=world.device).view(2, 4)
                 assert torch.equal(torch.cat(outputs), values.remainder(3).bool())
+            with pytest.raises(ValueError, match="AVG"):
+                comm.all_reduce(mask, op=torch.distributed.ReduceOp.AVG)
+            assert torch.equal(comm.all_reduce(mask), torch.ones_like(mask))
+
+            transposed = reshaped.T
+            buffers = [torch.empty_like(reshaped) for _ in range(2)] if rank else None
+            stream = torch.Stream(device=world.device)
+            stream.wait_stream(torch.cuda.current_stream(world.device))
+            with pytest.raises(ValueError, match="destination"):
+                comm.gather([mask, mask], mask, dst=1 - rank, stream=stream)
+            comm.gather(buffers, transposed, dst=1, stream=stream)
+            stream.synchronize()
+            if buffers is not None:
+                values = torch.arange(8, device=world.device, dtype=torch.int32)
+                assert torch.equal(torch.stack(buffers), values.view(2, 2, 2).mT)
         finally:
             comm.destroy()
 
