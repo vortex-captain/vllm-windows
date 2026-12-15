@@ -706,6 +706,8 @@ class PyNcclEplbCommunicator(EplbCommunicator):
         self._pynccl_comm = pynccl_comm
         self._stream = stream
         self._group_started = False
+        if sys.platform == "win32":
+            self._pending: list[tuple[bool, torch.Tensor, int]] = []
         self._log_initialized()
 
     def _ensure_group_started(self) -> None:
@@ -719,6 +721,9 @@ class PyNcclEplbCommunicator(EplbCommunicator):
         dst_rank: int,
         expert_id: int,  # unused by this backend
     ) -> None:
+        if sys.platform == "win32":
+            self._pending.extend((True, tensor, dst_rank) for tensor in tensors)
+            return
         self._ensure_group_started()
         for tensor in tensors:
             self._pynccl_comm.send(tensor, dst_rank, stream=self._stream)
@@ -729,11 +734,19 @@ class PyNcclEplbCommunicator(EplbCommunicator):
         src_rank: int,
         expert_id: int,  # unused by this backend
     ) -> None:
+        if sys.platform == "win32":
+            self._pending.extend((False, tensor, src_rank) for tensor in tensors)
+            return
         self._ensure_group_started()
         for tensor in tensors:
             self._pynccl_comm.recv(tensor, src_rank, stream=self._stream)
 
     def execute(self) -> None:
+        if sys.platform == "win32":
+            pending, self._pending = self._pending, []
+            if pending:
+                self._pynccl_comm.batch_p2p(pending, self._stream)
+            return
         if self._group_started:
             self._pynccl_comm.group_end()
             self._group_started = False

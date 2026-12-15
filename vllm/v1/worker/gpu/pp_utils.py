@@ -103,7 +103,9 @@ class PPHandler:
         )
         if self.pynccl is not None:
             self.pynccl.bind_stream(self.broadcast_stream)
-            self.local_src = get_pp_group().world_size - 1
+            self.local_src = torch.distributed.get_group_rank(
+                get_pp_group().cpu_group, self.last_rank
+            )
         else:
             # Dedicated subgroup for the sampled-token broadcast.
             self.broadcast_group = get_pp_group().make_sibling_device_group(

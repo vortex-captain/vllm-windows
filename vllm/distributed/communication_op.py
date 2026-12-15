@@ -10,20 +10,23 @@ import torch.distributed
 from .parallel_state import get_tp_group
 
 if sys.platform == "win32":
-    import math
+    from torch.distributed import ProcessGroup
 
     from .parallel_state import GroupCoordinator, get_windows_pynccl
 
+    def _device_group(group: GroupCoordinator | ProcessGroup) -> ProcessGroup:
+        return group if isinstance(group, ProcessGroup) else group.device_group
+
     def all_reduce_inplace(
         tensor: torch.Tensor,
-        group: GroupCoordinator,
+        group: GroupCoordinator | ProcessGroup,
         op: torch.distributed.ReduceOp = torch.distributed.ReduceOp.SUM,
         *,
         stream: torch.Stream | None = None,
     ) -> None:
         comm = get_windows_pynccl(group) if tensor.is_cuda else None
         if comm is None:
-            torch.distributed.all_reduce(tensor, op=op, group=group.device_group)
+            torch.distributed.all_reduce(tensor, op=op, group=_device_group(group))
             return
         buf = tensor.contiguous()
         comm.all_reduce(buf, out_tensor=buf, op=op, stream=stream)
@@ -31,12 +34,14 @@ if sys.platform == "win32":
             tensor.copy_(buf)
 
     def all_gather_into_tensor(
-        output: torch.Tensor, tensor: torch.Tensor, group: GroupCoordinator
+        output: torch.Tensor,
+        tensor: torch.Tensor,
+        group: GroupCoordinator | ProcessGroup,
     ) -> None:
         comm = get_windows_pynccl(group) if tensor.is_cuda else None
         if comm is None:
             torch.distributed.all_gather_into_tensor(
-                output, tensor, group=group.device_group
+                output, tensor, group=_device_group(group)
             )
             return
         assert output.device == tensor.device and output.dtype == tensor.dtype
@@ -63,7 +68,7 @@ if sys.platform == "win32":
     def all_to_all_into(
         output: torch.Tensor,
         tensor: torch.Tensor,
-        group: GroupCoordinator,
+        group: GroupCoordinator | ProcessGroup,
         output_split_sizes: list[int] | None = None,
         input_split_sizes: list[int] | None = None,
         *,
@@ -76,30 +81,15 @@ if sys.platform == "win32":
                 tensor,
                 output_split_sizes=output_split_sizes,
                 input_split_sizes=input_split_sizes,
-                group=group.device_group,
+                group=_device_group(group),
                 async_op=async_op,
             )
             if async_op:
                 work.wait()
             return
 
-        # Input and output rows can have different shapes (e.g. ShardQ).
-        # Convert each side's splits independently to element counts.
-        def counts(buf: torch.Tensor, splits: list[int] | None) -> list[int]:
-            if not splits:
-                assert buf.shape[0] % comm.world_size == 0
-                return [buf.numel() // comm.world_size] * comm.world_size
-            assert len(splits) == comm.world_size and sum(splits) == buf.shape[0]
-            assert all(n >= 0 for n in splits)
-            width = math.prod(buf.shape[1:])
-            return [n * width for n in splits]
-
-        assert output.device == tensor.device and output.dtype == tensor.dtype
         comm.all_to_all_single(
-            output.view(-1),
-            tensor.view(-1),
-            counts(output, output_split_sizes),
-            counts(tensor, input_split_sizes),
+            output, tensor, output_split_sizes or [], input_split_sizes or []
         )
 
 

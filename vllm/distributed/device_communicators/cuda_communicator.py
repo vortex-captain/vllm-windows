@@ -55,8 +55,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_world_size,
             use_all2all=use_all2all,
         )
+        if sys.platform == "win32":
+            from vllm.distributed.parallel_state import windows_nccl_selected
+
+            prefer_nccl = windows_nccl_selected() and self.device.type == "cuda"
+
         # Match the group name exactly so ETP does not enable TP-only backends.
-        if unique_name.split(":")[0] != "tp":
+        if unique_name.split(":")[0] != "tp" or (
+            sys.platform == "win32" and prefer_nccl
+        ):
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_torch_symm_mem = False
@@ -111,6 +118,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
             )
+            if sys.platform == "win32" and prefer_nccl and self.pynccl_comm.disabled:
+                raise RuntimeError(f"NCCL requested but unavailable for {unique_name}")
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
 
@@ -854,24 +863,20 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     input_split_sizes=input_split_sizes,
                 )
             input_ = input_.contiguous()
-            if input_split_sizes is None:
-                assert input_.shape[0] % self.world_size == 0
-                input_split_sizes = [
-                    input_.shape[0] // self.world_size
-                ] * self.world_size
-            if output_split_sizes is None:
+            if not output_split_sizes:
                 output = torch.empty_like(input_)
-                output_split_sizes = [
-                    output.shape[0] // self.world_size
-                ] * self.world_size
             else:
+                if len(output_split_sizes) != self.world_size or any(
+                    not isinstance(n, int) or n < 0 for n in output_split_sizes
+                ):
+                    raise ValueError("Expected one non-negative output split per rank")
                 output = torch.empty(
                     (sum(output_split_sizes), *tuple(input_.shape[1:])),
                     dtype=input_.dtype,
                     device=input_.device,
                 )
             pynccl_comm.all_to_all_single(
-                output, input_, output_split_sizes, input_split_sizes
+                output, input_, output_split_sizes or [], input_split_sizes or []
             )
             return output
 
@@ -1084,8 +1089,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         output_list = []
         pynccl_comm.group_start()
-        for inp in input_:
-            output_list.append(_all_gather_single(inp, sizes=sizes))
+        try:
+            for inp in input_:
+                output_list.append(_all_gather_single(inp, sizes=sizes))
+        except BaseException:
+            if sys.platform == "win32":
+                pynccl_comm.end_failed_group()
+            raise
         pynccl_comm.group_end()
 
         return output_list
@@ -1134,8 +1144,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
 
         pynccl_comm.group_start()
-        for symm_out, inp in zip(symm_outputs, inputs):
-            pynccl_comm.all_gather(symm_out, inp)
+        try:
+            for symm_out, inp in zip(symm_outputs, inputs):
+                pynccl_comm.all_gather(symm_out, inp)
+        except BaseException:
+            if sys.platform == "win32":
+                pynccl_comm.end_failed_group()
+            raise
         pynccl_comm.group_end()
 
         return symm_outputs

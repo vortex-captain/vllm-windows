@@ -429,7 +429,46 @@ if sys.platform == "win32":
     if TYPE_CHECKING:
         from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 
-    def get_windows_pynccl(group: "GroupCoordinator") -> "PyNcclCommunicator | None":
+    def windows_nccl_selected() -> bool:
+        return getattr(_WORLD, "_windows_world_comms", None) is not None
+
+    def get_windows_pynccl(
+        group: "GroupCoordinator | ProcessGroup",
+    ) -> "PyNcclCommunicator | None":
+        if isinstance(group, ProcessGroup):
+            if not windows_nccl_selected():
+                return None
+            world = get_world_group()
+            if group is torch.distributed.group.WORLD or group is world.device_group:
+                # Build these collective-only communicators on first use, not
+                # during bootstrap. The elastic and torch worlds can differ.
+                if group.size() == 1 or group.name() != "gloo":
+                    return None
+                comms = world._windows_world_comms
+                assert comms is not None
+                if group not in comms:
+                    from vllm.distributed.device_communicators.pynccl import (
+                        PyNcclCommunicator,
+                    )
+
+                    bootstrap = (
+                        getattr(world, "tcp_store_group", world.cpu_group)
+                        if group is world.device_group
+                        else group
+                    )
+                    comm = PyNcclCommunicator(bootstrap, world.device)
+                    if comm.disabled:
+                        raise RuntimeError("NCCL unavailable for CUDA world group")
+                    comms[group] = comm
+                return comms[group]
+            # Different groups with identical ranks can have independent ordering.
+            for ref in _groups.values():
+                coordinator = ref()
+                if coordinator is not None and getattr(
+                    coordinator, "device_group", None
+                ) is group:
+                    return get_windows_pynccl(coordinator)
+            return None
         device_comm = getattr(group, "device_communicator", None)
         comm = getattr(device_comm, "pynccl_comm", None)
         return comm if comm is not None and not comm.disabled else None
@@ -457,6 +496,7 @@ if sys.platform == "win32":
         world.cpu_all_reduce_(status)
         opted_out, failed = status.tolist()
         if not failed and opted_out in (0, world.world_size):
+            world._windows_world_comms = {} if not opted_out else None
             return
         _WORLD = None
         _NODE_COUNT = None
@@ -478,6 +518,9 @@ class GroupCoordinator:
         the processes in the group. It manages both CPU and device
         communication.
     """
+
+    if sys.platform == "win32":
+        _windows_world_comms: "dict[ProcessGroup, PyNcclCommunicator] | None" = None
 
     # available attributes:
     rank: int  # global rank
@@ -2721,6 +2764,10 @@ def destroy_model_parallel():
 def destroy_distributed_environment():
     global _WORLD, _NODE_COUNT
     if _WORLD:
+        if sys.platform == "win32" and _WORLD._windows_world_comms is not None:
+            for comm in _WORLD._windows_world_comms.values():
+                comm.destroy()
+            _WORLD._windows_world_comms = None
         _WORLD.destroy()
     _WORLD = None
     _NODE_COUNT = None
