@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 import tempfile
 from unittest.mock import Mock
 
@@ -438,6 +439,10 @@ class TestKvCacheScaleMapper:
         assert combined._map_name(name) == expected
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Checkpoint page-cache eviction is Linux-only",
+)
 @pytest.mark.parametrize(
     ("index", "calls"),
     [
