@@ -3,6 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
+import sys
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -86,6 +87,9 @@ from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 if TYPE_CHECKING:
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
@@ -247,9 +251,14 @@ def dcp_gather_kv_rows(
 ) -> torch.Tensor:
     """All-gather this rank's KV shard and return it in global token order."""
     gathered = gathered_buf[: get_dcp_group().world_size * local_padded.shape[0]]
-    dist.all_gather_into_tensor(
-        gathered, local_padded.contiguous(), group=get_dcp_group().device_group
-    )
+    if sys.platform == "win32":
+        communication_op.all_gather_into_tensor(
+            gathered, local_padded.contiguous(), get_dcp_group()
+        )
+    else:
+        dist.all_gather_into_tensor(
+            gathered, local_padded.contiguous(), group=get_dcp_group().device_group
+        )
     return torch.index_select(
         gathered, 0, deinterleave_idx, out=out_buf[: deinterleave_idx.shape[0]]
     )

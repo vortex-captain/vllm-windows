@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pipeline Parallelism utils for V2 Model Runner."""
 
+import sys
 from collections import deque
 from dataclasses import dataclass
 
@@ -14,6 +15,9 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+if sys.platform == "win32":
+    from vllm.distributed.parallel_state import get_windows_pynccl
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -92,10 +96,19 @@ class PPHandler:
         # between PP decodes.
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
 
-        # Dedicated subgroup for the sampled-token broadcast.
-        self.broadcast_group = get_pp_group().make_sibling_device_group(
-            group_desc="pp_broadcast"
+        self.pynccl = (
+            get_windows_pynccl(get_pp_group())
+            if sys.platform == "win32" and device.type == "cuda"
+            else None
         )
+        if self.pynccl is not None:
+            self.pynccl.bind_stream(self.broadcast_stream)
+            self.local_src = get_pp_group().world_size - 1
+        else:
+            # Dedicated subgroup for the sampled-token broadcast.
+            self.broadcast_group = get_pp_group().make_sibling_device_group(
+                group_desc="pp_broadcast"
+            )
         # Whether sampled tokens were broadcast this step.
         self.sampled_tokens_broadcast = False
         # Aux hidden states taken by earlier stages, and by this non-last stage.
@@ -245,15 +258,21 @@ class PPHandler:
             draft_tokens=slot.draft_tokens,
         )
 
+    def _broadcast(self, tensor: torch.Tensor) -> None:
+        if self.pynccl is not None:
+            self.pynccl.broadcast_tensor(tensor, self.local_src)
+        else:
+            torch.distributed.broadcast(
+                tensor, src=self.last_rank, group=self.broadcast_group
+            )
+
     def broadcast_drafts(self, draft_tokens: torch.Tensor) -> None:
         """Broadcast draft proposals so non-last ranks can embed real token ids."""
         assert self.is_last_rank
         if self.sampled_tokens_broadcast:
             with torch.cuda.stream(self.broadcast_stream):
                 self.broadcast_stream.wait_stream(self.main_stream)
-                torch.distributed.broadcast(
-                    draft_tokens, src=self.last_rank, group=self.broadcast_group
-                )
+                self._broadcast(draft_tokens)
                 draft_tokens.record_stream(self.broadcast_stream)
 
     def receive(self, input_batch: InputBatch, recv_drafts: bool) -> bool:
@@ -278,20 +297,14 @@ class PPHandler:
                 num_reqs, sample_len, dtype=torch.int64, device=self.device
             )
             combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
-            torch.distributed.broadcast(
-                sampled_tokens, src=self.last_rank, group=self.broadcast_group
-            )
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
+            self._broadcast(sampled_tokens)
+            self._broadcast(combined)
             draft_tokens = None
             if recv_drafts:
                 draft_tokens = sampled_tokens.new_empty(
                     num_reqs, self.num_speculative_steps
                 )
-                torch.distributed.broadcast(
-                    draft_tokens, src=self.last_rank, group=self.broadcast_group
-                )
+                self._broadcast(draft_tokens)
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
             # Must record_stream since these were allocated on broadcast stream but
@@ -336,14 +349,8 @@ class PPHandler:
             self.broadcast_stream.wait_stream(self.main_stream)
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
-            torch.distributed.broadcast(
-                sampled_token_ids.contiguous(),
-                src=self.last_rank,
-                group=self.broadcast_group,
-            )
+            self._broadcast(sampled_token_ids.contiguous())
             combined = torch.stack((num_sampled, num_rejected), dim=0)
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
+            self._broadcast(combined)
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
