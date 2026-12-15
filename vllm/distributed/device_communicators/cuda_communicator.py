@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import sys
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -109,6 +111,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
             )
+            if sys.platform == "win32" and self.pynccl_comm.disabled:
+                from vllm.distributed.parallel_state import windows_nccl_selected
+
+                if windows_nccl_selected() and self.device.type == "cuda":
+                    raise RuntimeError(
+                        f"NCCL requested but unavailable for {unique_name}"
+                    )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
 
@@ -834,6 +843,68 @@ class CudaCommunicator(DeviceCommunicatorBase):
         output = self._get_symm_scratch(role, shape, dtype, device)
         return output if is_symmetric_memory_tensor(output) else None
 
+    if sys.platform == "win32":
+
+        def all_to_all_single(
+            self,
+            input_: torch.Tensor,
+            output_split_sizes: list[int] | None = None,
+            input_split_sizes: list[int] | None = None,
+        ) -> torch.Tensor:
+            if self.world_size == 1:
+                return input_
+            pynccl_comm = self.pynccl_comm
+            if pynccl_comm is None or pynccl_comm.disabled or not input_.is_cuda:
+                return super().all_to_all_single(
+                    input_,
+                    output_split_sizes=output_split_sizes,
+                    input_split_sizes=input_split_sizes,
+                )
+            input_ = input_.contiguous()
+            if not output_split_sizes:
+                output = torch.empty_like(input_)
+            else:
+                if len(output_split_sizes) != self.world_size or any(
+                    not isinstance(n, int) or n < 0 for n in output_split_sizes
+                ):
+                    raise ValueError("Expected one non-negative output split per rank")
+                output = torch.empty(
+                    (sum(output_split_sizes), *tuple(input_.shape[1:])),
+                    dtype=input_.dtype,
+                    device=input_.device,
+                )
+            pynccl_comm.all_to_all_single(
+                output, input_, output_split_sizes or [], input_split_sizes or []
+            )
+            return output
+
+        def gather(
+            self, input_: torch.Tensor, dst: int = 0, dim: int = -1
+        ) -> torch.Tensor | None:
+            pynccl_comm = self.pynccl_comm
+            if pynccl_comm is None or pynccl_comm.disabled or not input_.is_cuda:
+                return super().gather(input_, dst=dst, dim=dim)
+
+            world_size = self.world_size
+            assert -input_.dim() <= dim < input_.dim(), (
+                f"Invalid dim ({dim}) for input tensor with shape {input_.size()}"
+            )
+            if dim < 0:
+                dim += input_.dim()
+
+            if self.rank_in_group == dst:
+                gather_list = [
+                    torch.empty_like(input_, memory_format=torch.contiguous_format)
+                    for _ in range(world_size)
+                ]
+            else:
+                gather_list = None
+            pynccl_comm.gather(gather_list, input_, dst=dst)
+            if self.rank_in_group == dst:
+                assert gather_list is not None
+                return torch.cat(gather_list, dim=dim)
+            return None
+
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
         """Sends a tensor to the destination rank in a blocking way."""
         """NOTE: `dst` is the local rank of the destination rank."""
@@ -1016,8 +1087,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         output_list = []
         pynccl_comm.group_start()
-        for inp in input_:
-            output_list.append(_all_gather_single(inp, sizes=sizes))
+        try:
+            for inp in input_:
+                output_list.append(_all_gather_single(inp, sizes=sizes))
+        except BaseException:
+            if sys.platform == "win32":
+                pynccl_comm.end_failed_group()
+            raise
         pynccl_comm.group_end()
 
         return output_list
@@ -1066,8 +1142,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 )
 
         pynccl_comm.group_start()
-        for symm_out, inp in zip(symm_outputs, inputs):
-            pynccl_comm.all_gather(symm_out, inp)
+        try:
+            for symm_out, inp in zip(symm_outputs, inputs):
+                pynccl_comm.all_gather(symm_out, inp)
+        except BaseException:
+            if sys.platform == "win32":
+                pynccl_comm.end_failed_group()
+            raise
         pynccl_comm.group_end()
 
         return symm_outputs

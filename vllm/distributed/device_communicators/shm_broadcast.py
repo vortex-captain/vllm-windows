@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
 import os
-import platform
 import torch
 import torch.distributed as dist
 import zmq
@@ -44,9 +43,9 @@ from vllm.utils.network_utils import (
     get_open_port,
     get_open_zmq_inproc_path,
     get_open_zmq_ipc_path,
+    get_tcp_uri,
     is_valid_ipv6_address,
 )
-from vllm.v1.utils import get_engine_client_zmq_addr
 
 logger = init_logger(__name__)
 
@@ -546,13 +545,10 @@ class MessageQueue:
             # message. otherwise, we will only receive the first subscription
             # see http://api.zeromq.org/3-3:zmq-setsockopt for more details
             self.local_socket.setsockopt(XPUB_VERBOSE, True)
-            if platform.system() == "Windows":
-                local_subscribe_addr = get_engine_client_zmq_addr(
-                    False, os.getenv("VLLM_HOST", "127.0.0.1"), get_open_port()
-                )
-                local_notify_addr = get_engine_client_zmq_addr(
-                    False, os.getenv("VLLM_HOST", "127.0.0.1"), get_open_port()
-                )
+            if sys.platform == "win32":
+                local_host = os.getenv("VLLM_HOST", "127.0.0.1")
+                local_subscribe_addr = get_tcp_uri(local_host, get_open_port())
+                local_notify_addr = get_tcp_uri(local_host, get_open_port())
             else:
                 local_subscribe_addr = get_open_zmq_ipc_path()
                 # Create the notification side of the SpinCondition

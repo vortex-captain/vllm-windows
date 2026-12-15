@@ -38,6 +38,7 @@ the same stages in the same order).
 from __future__ import annotations
 
 import ctypes
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -371,7 +372,14 @@ class SymmMemPeerTransport(PeerTransport):
             dtype=torch.int32,
             device=torch.accelerator.current_device_index(),
         )
-        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self._process_group())
+        if sys.platform == "win32":
+            from vllm.distributed import communication_op
+
+            communication_op.all_reduce_inplace(
+                flag, self._process_group(), dist.ReduceOp.MIN
+            )
+        else:
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=self._process_group())
         if not int(flag.item()):
             raise PeerMemoryError(f"{what} failed on some rank")
 

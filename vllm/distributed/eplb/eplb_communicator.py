@@ -4,6 +4,7 @@
 
 import contextlib
 import itertools
+import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -37,6 +38,9 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
+
+if sys.platform == "win32":
+    from vllm.distributed.parallel_state import get_windows_pynccl
 
 logger = init_logger(__name__)
 
@@ -702,6 +706,8 @@ class PyNcclEplbCommunicator(EplbCommunicator):
         self._pynccl_comm = pynccl_comm
         self._stream = stream
         self._group_started = False
+        if sys.platform == "win32":
+            self._pending: list[tuple[bool, torch.Tensor, int]] = []
         self._log_initialized()
 
     def _ensure_group_started(self) -> None:
@@ -715,6 +721,9 @@ class PyNcclEplbCommunicator(EplbCommunicator):
         dst_rank: int,
         expert_id: int,  # unused by this backend
     ) -> None:
+        if sys.platform == "win32":
+            self._pending.extend((True, tensor, dst_rank) for tensor in tensors)
+            return
         self._ensure_group_started()
         for tensor in tensors:
             self._pynccl_comm.send(tensor, dst_rank, stream=self._stream)
@@ -725,11 +734,19 @@ class PyNcclEplbCommunicator(EplbCommunicator):
         src_rank: int,
         expert_id: int,  # unused by this backend
     ) -> None:
+        if sys.platform == "win32":
+            self._pending.extend((False, tensor, src_rank) for tensor in tensors)
+            return
         self._ensure_group_started()
         for tensor in tensors:
             self._pynccl_comm.recv(tensor, src_rank, stream=self._stream)
 
     def execute(self) -> None:
+        if sys.platform == "win32":
+            pending, self._pending = self._pending, []
+            if pending:
+                self._pynccl_comm.batch_p2p(pending, self._stream)
+            return
         if self._group_started:
             self._pynccl_comm.group_end()
             self._group_started = False
@@ -965,6 +982,12 @@ def create_eplb_communicator(
     elif backend == "torch_xccl":
         return TorchDistXCCLStagedEplbCommunicator(ep_group=torch_group)
     elif backend == "torch_nccl":
+        if (
+            sys.platform == "win32"
+            and tensor_device_type == "cuda"
+            and get_windows_pynccl(group_coordinator) is not None
+        ):
+            return _create_pynccl()
         return TorchDistNcclEplbCommunicator(ep_group=torch_group)
     elif backend == "pynccl":
         return _create_pynccl()

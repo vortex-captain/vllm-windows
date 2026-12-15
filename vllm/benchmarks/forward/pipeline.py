@@ -4,6 +4,7 @@
 
 import gzip
 import json
+import sys
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -237,6 +238,10 @@ class PipelineBench(ForwardBench):
 
     def _stream(self, profile: bool = False):
         pp, world = get_pp_group(), get_world_group()
+        if sys.platform == "win32":
+            from vllm.distributed.parallel_state import get_windows_pynccl
+
+            comm = get_windows_pynccl(pp)
         tp = get_tp_group()
         received = []
         if not pp.is_first_rank:
@@ -283,11 +288,14 @@ class PipelineBench(ForwardBench):
             for _ in range(count + 2 * margin):
                 self.reset_graph.replay()
                 for tensor, buffer, sharded in received:
-                    dist.irecv(
-                        buffer,
-                        pp.ranks[pp.rank_in_group - 1],
-                        group=pp.device_group,
-                    ).wait()
+                    if sys.platform == "win32" and comm is not None and buffer.is_cuda:
+                        comm.irecv(buffer, pp.rank_in_group - 1).wait()
+                    else:
+                        dist.irecv(
+                            buffer,
+                            pp.ranks[pp.rank_in_group - 1],
+                            group=pp.device_group,
+                        ).wait()
                     if sharded:
                         tensor.copy_(tp.all_gather(buffer, dim=0).reshape(tensor.shape))
                 if not profile:
@@ -301,11 +309,14 @@ class PipelineBench(ForwardBench):
                     starts.append(start)
                     ends.append(end)
                 for tensor in sent:
-                    dist.isend(
-                        tensor,
-                        pp.ranks[pp.rank_in_group + 1],
-                        group=pp.device_group,
-                    ).wait()
+                    if sys.platform == "win32" and comm is not None and tensor.is_cuda:
+                        comm.isend(tensor, pp.rank_in_group + 1).wait()
+                    else:
+                        dist.isend(
+                            tensor,
+                            pp.ranks[pp.rank_in_group + 1],
+                            group=pp.device_group,
+                        ).wait()
             torch.accelerator.synchronize()
         if profile and not torch_profile:
             torch.cuda.profiler.stop()

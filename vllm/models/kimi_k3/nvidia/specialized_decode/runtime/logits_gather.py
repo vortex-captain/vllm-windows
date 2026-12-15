@@ -16,6 +16,7 @@ unchanged, but for the BF16 pair (+0, -0) (the sentinel word), which arrives as
 (+0, +0): the same values to the sampler (comparisons, sums, exp).
 """
 
+import sys
 from functools import partial
 
 import torch
@@ -128,7 +129,14 @@ def _install_gather(lp, group, device, tp, rank, shard, rows):
     # minimum of the ranks' outcomes. It also orders every rank's armed mailbox
     # before any rank's first push.
     built = torch.tensor([int(gather is not None)], dtype=torch.int32, device=device)
-    torch.distributed.all_reduce(built, op=torch.distributed.ReduceOp.MIN, group=group)
+    if sys.platform == "win32":
+        from vllm.distributed import communication_op
+
+        communication_op.all_reduce_inplace(
+            built, group, torch.distributed.ReduceOp.MIN
+        )
+    else:
+        torch.distributed.all_reduce(built, op=torch.distributed.ReduceOp.MIN, group=group)
     if not built.item():
         logger.warning_once("Specialized decode logits gather stays stock: %s", error)
         return ()

@@ -5,6 +5,7 @@
 This involves the exchange of expert weights between GPUs.
 """
 
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -22,6 +23,9 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
+
+if sys.platform == "win32":
+    from vllm.distributed.eplb.eplb_communicator import PyNcclEplbCommunicator
 
 logger = init_logger(__name__)
 
@@ -760,6 +764,17 @@ def rearrange_expert_weights_inplace(
 
     if is_profile:
         if communicator.needs_profile_buffer_reservation:
+            if sys.platform == "win32" and isinstance(
+                communicator, PyNcclEplbCommunicator
+            ):
+                for weight, buffer in zip(first_layer_weights, expert_buffer):
+                    torch.distributed.barrier(group=ep_group)
+                    # Each receive needs exclusive use of the single scratch buffer.
+                    for offset in range(1, ep_size):
+                        communicator.add_send([weight], (ep_rank + offset) % ep_size, 0)
+                        communicator.add_recv([buffer], (ep_rank - offset) % ep_size, 0)
+                        communicator.execute()
+                return
             # Reserve NCCL communication buffers via a dummy all_gather.
             # Backends that pre-allocate their own transfer buffers
             # skip this to avoid the extra memory spike during profiling.

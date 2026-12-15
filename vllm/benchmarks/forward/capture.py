@@ -10,6 +10,7 @@ metadata. Each replay first restores the KV blocks the step writes, so state the
 forward mutates in place (e.g. compressor state) is the same on every replay.
 """
 
+import sys
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,9 @@ from vllm.distributed.parallel_state import get_world_group, graph_capture
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 if TYPE_CHECKING:
     from vllm.benchmarks.forward.speculator import DraftBench
@@ -256,7 +260,10 @@ class ForwardBench:
         )
         if world.world_size > 1:
             # Initialize the communicator outside capture.
-            torch.distributed.all_reduce(flag, group=world.device_group)
+            if sys.platform == "win32":
+                communication_op.all_reduce_inplace(flag, world.device_group)
+            else:
+                torch.distributed.all_reduce(flag, group=world.device_group)
         with graph_capture(self.device) as capture_context:
             stream = capture_context.stream
             # Some kernels set up per-stream state on first use, outside capture.
@@ -269,7 +276,10 @@ class ForwardBench:
             with torch.cuda.graph(graph, stream=stream):
                 restore()
                 if world.world_size > 1:
-                    torch.distributed.all_reduce(flag, group=world.device_group)
+                    if sys.platform == "win32":
+                        communication_op.all_reduce_inplace(flag, world.device_group)
+                    else:
+                        torch.distributed.all_reduce(flag, group=world.device_group)
                 self._events[0].record()
                 output = self._run_model()
                 self._events[1].record()
@@ -330,9 +340,14 @@ class ForwardBench:
             times.append(start.elapsed_time(end) * 1000)
         arr = torch.tensor(times, device=self.device)
         if world.world_size > 1:
-            torch.distributed.all_reduce(
-                arr, op=torch.distributed.ReduceOp.MAX, group=world.device_group
-            )
+            if sys.platform == "win32":
+                communication_op.all_reduce_inplace(
+                    arr, world.device_group, torch.distributed.ReduceOp.MAX
+                )
+            else:
+                torch.distributed.all_reduce(
+                    arr, op=torch.distributed.ReduceOp.MAX, group=world.device_group
+                )
         arr = arr.cpu().numpy()
         sample_medians = np.median(arr.reshape(self.samples, -1), axis=1)
         median = float(np.median(arr))
