@@ -23,6 +23,7 @@ is not a user switch.
 """
 
 import os
+import sys
 import threading
 
 import torch
@@ -69,7 +70,14 @@ def multicast_rendezvous(tensor: torch.Tensor, group, what: str):
     handle = symm_mem.rendezvous(tensor, group)
     mc = int(handle.multicast_ptr or 0)
     flag = torch.tensor([1 if mc else 0], dtype=torch.int32, device=tensor.device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=_process_group(group))
+    if sys.platform == "win32":
+        from vllm.distributed import communication_op
+
+        communication_op.all_reduce_inplace(
+            flag, _process_group(group), dist.ReduceOp.MIN
+        )
+    else:
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=_process_group(group))
     if not flag.item():
         logger.warning_once(
             "%s: no NVLink multicast object on some rank of its group (the rack's "

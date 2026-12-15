@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import sys
 import typing as tp
 from dataclasses import dataclass
 from functools import wraps
@@ -26,6 +27,10 @@ from transformers.modeling_utils import PreTrainedModel
 from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
 from transformers.models.qwen2.modeling_qwen2 import Qwen2Model
 
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
+    from vllm.distributed.parallel_state import get_windows_pynccl
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,7 +45,10 @@ def _vq_default(val: tp.Any, d: tp.Any) -> tp.Any:
 
 def _ema_inplace(moving_avg, new, decay: float):
     if dist.is_initialized():
-        dist.all_reduce(new, op=dist.ReduceOp.SUM)
+        if sys.platform == "win32" and new.is_cuda:
+            communication_op.all_reduce_inplace(new, dist.group.WORLD)
+        else:
+            dist.all_reduce(new, op=dist.ReduceOp.SUM)
     moving_avg.data.mul_(decay).add_(new, alpha=(1 - decay))
 
 
@@ -65,6 +73,11 @@ def _sample_vectors(samples, num: int):
     selected_samples = samples[indices]
 
     if dist.is_initialized():
+        if sys.platform == "win32" and selected_samples.is_cuda:
+            comm = get_windows_pynccl(dist.group.WORLD)
+            if comm is not None:
+                comm.broadcast_tensor(selected_samples, 0)
+                return selected_samples
         dist.broadcast(selected_samples, src=0)
 
     return selected_samples
@@ -91,8 +104,12 @@ def _kmeans(samples, num_clusters: int, num_iters: int = 10):
         )
 
         if dist.is_initialized():
-            dist.all_reduce(bins, op=dist.ReduceOp.SUM)
-            dist.all_reduce(new_means, op=dist.ReduceOp.SUM)
+            if sys.platform == "win32" and bins.is_cuda:
+                communication_op.all_reduce_inplace(bins, dist.group.WORLD)
+                communication_op.all_reduce_inplace(new_means, dist.group.WORLD)
+            else:
+                dist.all_reduce(bins, op=dist.ReduceOp.SUM)
+                dist.all_reduce(new_means, op=dist.ReduceOp.SUM)
 
         zero_mask = bins == 0
         bins_min_clamped = bins.masked_fill(zero_mask, 1)

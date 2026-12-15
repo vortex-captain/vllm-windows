@@ -38,10 +38,14 @@ Every check runs on every rank and is agreed across the group before any rank
 raises, so a refusal never leaves the other ranks waiting in a collective.
 """
 
+import sys
 from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 # Rows of one m-tile and bytes of one (m-tile, k-tile) block of the 128x4
 # block-scale interleave.
@@ -170,7 +174,10 @@ def agree(group: dist.ProcessGroup, reason: str | None, device) -> str | None:
     """None when no rank of `group` has a reason; else this rank's reason, or
     that another rank refused. Collective."""
     flag = torch.tensor([0 if reason is None else 1], dtype=torch.int32, device=device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
+    if sys.platform == "win32" and flag.is_cuda:
+        communication_op.all_reduce_inplace(flag, group, dist.ReduceOp.MAX)
+    else:
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=group)
     if int(flag.item()) == 0:
         return None
     return reason or "another rank refused"
@@ -182,7 +189,10 @@ def check_global_scales(stock: StockNvfp4, group: dist.ProcessGroup) -> str | No
     world = dist.get_world_size(group)
     local = torch.cat([stock.a1_gscale, stock.a2_gscale]).view(torch.int32)
     gathered = torch.empty((world, 2), dtype=torch.int32, device=local.device)
-    dist.all_gather_into_tensor(gathered, local.contiguous(), group=group)
+    if sys.platform == "win32":
+        communication_op.all_gather_into_tensor(gathered, local.contiguous(), group)
+    else:
+        dist.all_gather_into_tensor(gathered, local.contiguous(), group=group)
     if not bool((gathered == gathered[0]).all()):
         return "the experts' global input scales differ across ranks"
     return None
@@ -220,13 +230,19 @@ def reshard_nvfp4(
         # One kind at a time: the pack buffer is the only transient copy.
         packed = view.contiguous()
         received = torch.empty(final, dtype=torch.uint8, device=device)
-        dist.all_to_all_single(received, packed, group=group)
+        if sys.platform == "win32":
+            communication_op.all_to_all_into(received, packed, group)
+        else:
+            dist.all_to_all_single(received, packed, group=group)
         del packed
         out.append(received)
     scalars = []
     for local in (stock.g1_alphas, stock.g1_scale_c, stock.g2_alphas):
         gathered = torch.empty((num_experts,), dtype=torch.float32, device=device)
-        dist.all_gather_into_tensor(gathered, local, group=group)
+        if sys.platform == "win32":
+            communication_op.all_gather_into_tensor(gathered, local, group)
+        else:
+            dist.all_gather_into_tensor(gathered, local, group=group)
         scalars.append(gathered)
     w13, w13_sf, w2, w2_sf = out
     g1_alphas, g1_scale_c, g2_alphas = scalars
@@ -271,10 +287,16 @@ def probe_rel_l2(
     if reason is not None:
         raise RuntimeError(reason)
     summed = tp_rows.float()
-    dist.all_reduce(summed, group=group)
+    if sys.platform == "win32":
+        communication_op.all_reduce_inplace(summed, group)
+    else:
+        dist.all_reduce(summed, group=group)
     # The norms in FP64: BF16 rows of large magnitude must not overflow them.
     summed = summed.to(torch.bfloat16).double()[ep_local]
     want = ep_rows.double()[ep_local]
     sums = torch.stack([(summed - want).square().sum(), want.square().sum()])
-    dist.all_reduce(sums, group=group)
+    if sys.platform == "win32":
+        communication_op.all_reduce_inplace(sums, group)
+    else:
+        dist.all_reduce(sums, group=group)
     return float((sums[0] / sums[1]).sqrt())

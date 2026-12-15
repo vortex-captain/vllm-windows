@@ -17,6 +17,7 @@ every context.
 """
 
 import math
+import sys
 from functools import cache
 
 import cutlass
@@ -191,7 +192,12 @@ class DcpBox:
         project the rows of every gathered head). Collective: call on every rank."""
         heads = w_uv.transpose(1, 2).contiguous()  # [H, 128, 512]
         gathered = heads.new_empty((self.size * heads.shape[0], *heads.shape[1:]))
-        torch.distributed.all_gather_into_tensor(gathered, heads, group=self.group)
+        if sys.platform == "win32":
+            from vllm.distributed import communication_op
+
+            communication_op.all_gather_into_tensor(gathered, heads, self.group)
+        else:
+            torch.distributed.all_gather_into_tensor(gathered, heads, group=self.group)
         return gathered.transpose(1, 2)
 
     def value_weights(self, w_uv):
