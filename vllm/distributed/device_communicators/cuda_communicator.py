@@ -55,15 +55,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_world_size,
             use_all2all=use_all2all,
         )
-        if sys.platform == "win32":
-            from vllm.distributed.parallel_state import windows_nccl_selected
-
-            prefer_nccl = windows_nccl_selected() and self.device.type == "cuda"
-
         # Match the group name exactly so ETP does not enable TP-only backends.
-        if unique_name.split(":")[0] != "tp" or (
-            sys.platform == "win32" and prefer_nccl
-        ):
+        if unique_name.split(":")[0] != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_torch_symm_mem = False
@@ -118,8 +111,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
             )
-            if sys.platform == "win32" and prefer_nccl and self.pynccl_comm.disabled:
-                raise RuntimeError(f"NCCL requested but unavailable for {unique_name}")
+            if sys.platform == "win32" and self.pynccl_comm.disabled:
+                from vllm.distributed.parallel_state import windows_nccl_selected
+
+                if windows_nccl_selected() and self.device.type == "cuda":
+                    raise RuntimeError(
+                        f"NCCL requested but unavailable for {unique_name}"
+                    )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
 
