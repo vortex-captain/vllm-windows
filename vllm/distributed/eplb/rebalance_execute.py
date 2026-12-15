@@ -5,6 +5,7 @@
 This involves the exchange of expert weights between GPUs.
 """
 
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -22,6 +23,9 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
+
+if sys.platform == "win32":
+    from vllm.distributed.eplb.eplb_communicator import PyNcclEplbCommunicator
 
 logger = init_logger(__name__)
 
@@ -764,13 +768,23 @@ def rearrange_expert_weights_inplace(
             # the pre-allocated expert_buffer to avoid a duplicate full-layer
             # allocation during profiling.
             for weight, buffer in zip(first_layer_weights, expert_buffer):
-                dummy_recv_buffer = [buffer for _ in range(ep_size)]
-                torch.distributed.barrier(group=ep_group)
-                all_gather(
-                    dummy_recv_buffer,
-                    weight,
-                    group=ep_group,
-                )
+                if sys.platform == "win32" and isinstance(
+                    communicator, PyNcclEplbCommunicator
+                ):
+                    torch.distributed.barrier(group=ep_group)
+                    # Each receive needs exclusive use of the single scratch buffer.
+                    for offset in range(1, ep_size):
+                        communicator.add_send([weight], (ep_rank + offset) % ep_size, 0)
+                        communicator.add_recv([buffer], (ep_rank - offset) % ep_size, 0)
+                        communicator.execute()
+                else:
+                    dummy_recv_buffer = [buffer for _ in range(ep_size)]
+                    torch.distributed.barrier(group=ep_group)
+                    all_gather(
+                        dummy_recv_buffer,
+                        weight,
+                        group=ep_group,
+                    )
         return
 
     weights_buffer = list(expert_buffer)
