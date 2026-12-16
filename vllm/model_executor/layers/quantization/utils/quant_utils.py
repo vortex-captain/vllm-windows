@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """This file is used for /tests and /benchmarks."""
 
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -16,6 +17,9 @@ from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.linear import LinearBase
@@ -55,11 +59,16 @@ def amax_for_tp_weight_quant(amax: torch.Tensor, is_sharded: bool) -> torch.Tens
     it would as part of the whole weight.
     """
     if is_sharded:
-        torch.distributed.all_reduce(
-            amax,
-            op=torch.distributed.ReduceOp.MAX,
-            group=get_tp_group().device_group,
-        )
+        if sys.platform == "win32":
+            communication_op.all_reduce_inplace(
+                amax, get_tp_group(), torch.distributed.ReduceOp.MAX
+            )
+        else:
+            torch.distributed.all_reduce(
+                amax,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_tp_group().device_group,
+            )
     return amax
 
 
@@ -70,11 +79,16 @@ def amax_for_moe_weight_quant(amax: torch.Tensor, moe_tp_size: int) -> torch.Ten
     experts, so no reduction is needed.
     """
     if moe_tp_size > 1:
-        torch.distributed.all_reduce(
-            amax,
-            op=torch.distributed.ReduceOp.MAX,
-            group=get_ep_group().device_group,
-        )
+        if sys.platform == "win32":
+            communication_op.all_reduce_inplace(
+                amax, get_ep_group(), torch.distributed.ReduceOp.MAX
+            )
+        else:
+            torch.distributed.all_reduce(
+                amax,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_ep_group().device_group,
+            )
     return amax
 
 
@@ -92,11 +106,16 @@ def amax_for_moe_activation_quant(
     if enable_eplb:
         from vllm.distributed.parallel_state import get_ep_group
 
-        torch.distributed.all_reduce(
-            a_max,
-            op=torch.distributed.ReduceOp.MAX,
-            group=get_ep_group().device_group,
-        )
+        if sys.platform == "win32":
+            communication_op.all_reduce_inplace(
+                a_max, get_ep_group(), torch.distributed.ReduceOp.MAX
+            )
+        else:
+            torch.distributed.all_reduce(
+                a_max,
+                op=torch.distributed.ReduceOp.MAX,
+                group=get_ep_group().device_group,
+            )
     return a_max
 
 

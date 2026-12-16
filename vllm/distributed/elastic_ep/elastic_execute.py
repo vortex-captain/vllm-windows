@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import sys
 import weakref
 from collections.abc import Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -59,6 +60,9 @@ from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 logger = init_logger(__name__)
 
@@ -363,11 +367,17 @@ class ElasticEPScalingExecutor:
 
     def _warm_target_groups(self, dp_group, ep_group) -> None:
         assert dp_group is not None and ep_group is not None
-        stream = torch.Stream(device=dp_group.device)
+        if sys.platform == "win32" and dp_group.device.type == "cuda":
+            stream = torch.cuda.Stream(device=dp_group.device)
+        else:
+            stream = torch.Stream(device=dp_group.device)
         with stream:
             tensor = torch.zeros(1, dtype=torch.int32, device=dp_group.device)
             for group in (dp_group, ep_group):
-                torch.distributed.all_reduce(tensor, group=group.device_group)
+                if sys.platform == "win32":
+                    communication_op.all_reduce_inplace(tensor, group, stream=stream)
+                else:
+                    torch.distributed.all_reduce(tensor, group=group.device_group)
                 stream.synchronize()
 
     def broadcast_expert_mapping(self) -> None:

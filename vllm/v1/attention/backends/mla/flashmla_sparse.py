@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar
 
@@ -56,6 +57,9 @@ from vllm.v1.attention.ops.flashmla import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
@@ -1040,9 +1044,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             *self.workspace_specs
         )
         gathered_kv = gathered_kv_workspace[: self.dcp_world_size * shard_rows]
-        dist.all_gather_into_tensor(
-            gathered_kv, shard, group=get_dcp_group().device_group
-        )
+        if sys.platform == "win32":
+            communication_op.all_gather_into_tensor(gathered_kv, shard, get_dcp_group())
+        else:
+            dist.all_gather_into_tensor(
+                gathered_kv, shard, group=get_dcp_group().device_group
+            )
 
         tokens = chunk.tokens_slice
         topk_indices, topk_length = triton_convert_req_index_to_global_index(

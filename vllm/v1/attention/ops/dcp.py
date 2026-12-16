@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
@@ -39,6 +40,9 @@ from vllm.v1.attention.ops.cp_common import (
     direct_cp_multicast_enabled,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 logger = init_logger(__name__)
 
@@ -1093,13 +1097,21 @@ def dcp_a2a_lse_reduce(
         lse_pack_dim=lse_pack_dim,
     )
 
-    work = dist.all_to_all_single(
-        recv_buffer.view(-1),
-        send_buffer.view(-1),
-        group=cp_group.device_group,
-        async_op=True,
-    )
-    work.wait()
+    if sys.platform == "win32":
+        communication_op.all_to_all_into(
+            recv_buffer.view(-1),
+            send_buffer.view(-1),
+            cp_group,
+            async_op=True,
+        )
+    else:
+        work = dist.all_to_all_single(
+            recv_buffer.view(-1),
+            send_buffer.view(-1),
+            group=cp_group.device_group,
+            async_op=True,
+        )
+        work.wait()
 
     if out is None:
         out = torch.empty(
@@ -1909,6 +1921,10 @@ class MLADCPManager:
                 "Using direct symmetric-memory DCP chunked-context KV gather for MLA."
             )
             self._kv_gather = direct_workspace.gather
+        elif sys.platform == "win32" and workspace.is_cuda:
+            self._kv_gather = functools.partial(
+                communication_op.all_gather_into_tensor, group=self.group
+            )
         else:
             self._kv_gather = functools.partial(
                 torch.distributed.all_gather_into_tensor,

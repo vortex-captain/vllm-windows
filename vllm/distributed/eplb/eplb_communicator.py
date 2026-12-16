@@ -4,6 +4,7 @@
 
 import contextlib
 import itertools
+import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -37,6 +38,9 @@ from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
+
+if sys.platform == "win32":
+    from vllm.distributed.parallel_state import get_windows_pynccl
 
 logger = init_logger(__name__)
 
@@ -965,6 +969,12 @@ def create_eplb_communicator(
     elif backend == "torch_xccl":
         return TorchDistXCCLStagedEplbCommunicator(ep_group=torch_group)
     elif backend == "torch_nccl":
+        if (
+            sys.platform == "win32"
+            and tensor_device_type == "cuda"
+            and get_windows_pynccl(group_coordinator) is not None
+        ):
+            return _create_pynccl()
         return TorchDistNcclEplbCommunicator(ep_group=torch_group)
     elif backend == "pynccl":
         return _create_pynccl()
