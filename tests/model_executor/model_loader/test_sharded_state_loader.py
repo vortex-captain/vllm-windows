@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import fnmatch
 import multiprocessing as mp
 import os
 import shutil
+import time
+from queue import Empty
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -14,6 +17,7 @@ import torch
 from vllm import LLM, SamplingParams
 from vllm.model_executor.model_loader import ShardedStateLoader
 from vllm.transformers_utils.repo_utils import hf_api
+from vllm.utils.system_utils import kill_process_tree
 
 prompts = [
     "Hello, my name is",
@@ -395,6 +399,33 @@ def _run_generate(input_dir, queue: mp.Queue, **kwargs):
     queue.join_thread()
 
 
+_CHILD_TIMEOUT = 1800  # seconds
+
+
+def _join_child(p, what: str) -> None:
+    p.join(_CHILD_TIMEOUT)
+    if p.is_alive():
+        kill_process_tree(p.pid)
+        p.join()
+        pytest.fail(f"{what} process did not exit within {_CHILD_TIMEOUT} s")
+    assert p.exitcode == 0, f"{what} process failed with exit code {p.exitcode}"
+
+
+def _get_child_result(p, queue: mp.Queue):
+    """Return what the generate process put on the queue."""
+    deadline = time.monotonic() + _CHILD_TIMEOUT
+    while p.is_alive() and time.monotonic() < deadline:
+        with contextlib.suppress(Empty):
+            return queue.get(timeout=10)
+    with contextlib.suppress(Empty):  # the child may exit right after its put()
+        return queue.get(timeout=10)
+    if p.is_alive():
+        kill_process_tree(p.pid)
+        p.join()
+        pytest.fail(f"generate process gave no result within {_CHILD_TIMEOUT} s")
+    pytest.fail(f"generate process exited with code {p.exitcode} without a result")
+
+
 @pytest.mark.parametrize("enable_lora", [False, True])
 @pytest.mark.parametrize("tp_size", [1, 2])
 def test_sharded_state_loader(
@@ -426,7 +457,7 @@ def test_sharded_state_loader(
             ),
         )
         p.start()
-        p.join()
+        _join_child(p, "writer")
 
         queue = ctx.Queue()
 
@@ -446,8 +477,8 @@ def test_sharded_state_loader(
         # the child process may block while writing to the queue and never
         # terminate, causing the parent to wait indefinitely on p.join().
         # See: https://github.com/vllm-project/vllm/pull/22371#discussion_r2257773814
-        out_before = queue.get()
-        p.join()
+        out_before = _get_child_result(p, queue)
+        _join_child(p, "generate")
         queue.close()
         queue.join_thread()
 
@@ -470,8 +501,8 @@ def test_sharded_state_loader(
         # the child process may block while writing to the queue and never
         # terminate, causing the parent to wait indefinitely on p.join().
         # See: https://github.com/vllm-project/vllm/pull/22371#discussion_r2257773814
-        out_after = queue.get()
-        p.join()
+        out_after = _get_child_result(p, queue)
+        _join_child(p, "generate")
         queue.close()
         queue.join_thread()
 
@@ -522,8 +553,7 @@ def _run_sharded_state_round_trip(
             ),
         )
         p.start()
-        p.join()
-        assert p.exitcode == 0, f"writer process failed with exit code {p.exitcode}"
+        _join_child(p, "writer")
 
         if pp_size > 1:
             # PP checkpoints must use the pp/tp-aware naming scheme so that
@@ -554,9 +584,8 @@ def _run_sharded_state_round_trip(
         # the child process may block while writing to the queue and never
         # terminate, causing the parent to wait indefinitely on p.join().
         # See: https://github.com/vllm-project/vllm/pull/22371#discussion_r2257773814
-        out_before = queue.get()
-        p.join()
-        assert p.exitcode == 0, f"generate process failed with exit code {p.exitcode}"
+        out_before = _get_child_result(p, queue)
+        _join_child(p, "generate")
         queue.close()
         queue.join_thread()
 
@@ -573,9 +602,8 @@ def _run_sharded_state_round_trip(
             ),
         )
         p.start()
-        out_after = queue.get()
-        p.join()
-        assert p.exitcode == 0, f"generate process failed with exit code {p.exitcode}"
+        out_after = _get_child_result(p, queue)
+        _join_child(p, "generate")
         queue.close()
         queue.join_thread()
 
