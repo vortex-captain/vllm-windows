@@ -24,6 +24,7 @@
 """Inference-only Ernie VL model compatible with HuggingFace weights."""
 
 import math
+import sys
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal
@@ -95,6 +96,9 @@ from .utils import (
 )
 from .vision import get_vit_attn_backend
 
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
+
 logger = init_logger(__name__)
 
 # === Vision Transformer === #
@@ -102,12 +106,17 @@ logger = init_logger(__name__)
 
 def all_gather_interleave(local_tensor, hidden_size: int, tp_size: int):
     """All-gather the input tensor interleavely across model parallel group."""
-    import torch.distributed as dist
+    if sys.platform == "win32":
+        gathered_tensors = communication_op.all_gather_list(
+            local_tensor, parallel_state.get_tp_group()
+        )
+    else:
+        import torch.distributed as dist
 
-    gathered_tensors = [torch.zeros_like(local_tensor) for _ in range(tp_size)]
-    dist.all_gather(
-        gathered_tensors, local_tensor, group=parallel_state.get_tp_group().device_group
-    )
+        gathered_tensors = [torch.zeros_like(local_tensor) for _ in range(tp_size)]
+        dist.all_gather(
+            gathered_tensors, local_tensor, group=parallel_state.get_tp_group().device_group
+        )
 
     gathered_tensors_split = [
         torch.split(tensor, hidden_size // tp_size, -1) for tensor in gathered_tensors

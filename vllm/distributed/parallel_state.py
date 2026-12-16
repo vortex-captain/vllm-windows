@@ -26,6 +26,7 @@ If you only need to use the distributed environment without model/pipeline
 import contextlib
 import gc
 import pickle
+import sys
 import weakref
 from collections import deque, namedtuple
 from collections.abc import Callable, Iterator
@@ -424,6 +425,51 @@ direct_register_custom_op(
 )
 
 
+if sys.platform == "win32":
+    if TYPE_CHECKING:
+        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+    def get_windows_pynccl(group: "GroupCoordinator") -> "PyNcclCommunicator | None":
+        device_comm = getattr(group, "device_communicator", None)
+        comm = getattr(device_comm, "pynccl_comm", None)
+        return comm if comm is not None and not comm.disabled else None
+
+    def _check_windows_nccl(world: "GroupCoordinator") -> None:
+        global _WORLD, _NODE_COUNT
+        if world.world_size == 1 or world.device.type != "cuda":
+            return
+
+        # Agree before any rank enters the PyNCCL unique-ID broadcast.
+        disabled = envs.VLLM_DISABLE_PYNCCL
+        error = None
+        if not disabled:
+            try:
+                from vllm.distributed.device_communicators.pynccl_wrapper import (
+                    NCCLLibrary,
+                )
+
+                NCCLLibrary()
+            except Exception as exc:
+                error = exc
+        status = torch.tensor(
+            [int(disabled), int(error is not None)], device="cpu", dtype=torch.int32
+        )
+        world.cpu_all_reduce_(status)
+        opted_out, failed = status.tolist()
+        if not failed and opted_out in (0, world.world_size):
+            return
+        _WORLD = None
+        _NODE_COUNT = None
+        world.destroy()
+        if failed:
+            raise RuntimeError(
+                f"Windows NCCL requested but {failed} of {world.world_size} ranks "
+                "could not load NCCL. Check nccl.dll and VLLM_NCCL_SO_PATH. "
+                "Refusing to fall back to Gloo for CUDA tensors."
+            ) from error
+        raise RuntimeError("Set VLLM_DISABLE_PYNCCL consistently on all ranks.")
+
+
 class GroupCoordinator:
     """PyTorch ProcessGroup wrapper for a group of processes.
     PyTorch ProcessGroup is bound to one specific communication backend,
@@ -486,7 +532,9 @@ class GroupCoordinator:
 
         # VLLM_DISTRIBUTED_USE_SPLIT_GROUP gates the new ``split_group``
         # codepath. Default (False) preserves the legacy ``new_group`` path.
-        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and (
+            sys.platform != "win32" or str(torch_distributed_backend) != "gloo"
+        ):
             self_device_group, self_cpu_group = _create_subgroups_split_group(
                 group_ranks, group_name, torch_distributed_backend
             )
@@ -867,6 +915,11 @@ class GroupCoordinator:
         if self.world_size == 1:
             return input_
         # Broadcast.
+        if sys.platform == "win32" and input_.is_cuda:
+            comm = get_windows_pynccl(self)
+            if comm is not None:
+                comm.broadcast_tensor(input_, src)
+                return input_
         torch.distributed.broadcast(
             input_, src=self.ranks[src], group=self.device_group
         )
@@ -1019,6 +1072,8 @@ class GroupCoordinator:
 
         group = self.device_group
         metadata_group = self.cpu_group
+        if sys.platform == "win32":
+            comm = get_windows_pynccl(self)
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         rank_in_group = self.rank_in_group
@@ -1036,6 +1091,9 @@ class GroupCoordinator:
             for tensor in tensor_list:
                 if tensor.numel() == 0:
                     # Skip broadcasting empty tensors.
+                    continue
+                if sys.platform == "win32" and comm is not None and tensor.is_cuda:
+                    comm.broadcast_tensor(tensor, src)
                     continue
                 if tensor.is_cpu:
                     # use metadata_group for CPU tensors
@@ -1062,6 +1120,10 @@ class GroupCoordinator:
                     )
                     if tensor.numel() == 0:
                         # Skip broadcasting empty tensors.
+                        tensor_dict[key] = tensor
+                        continue
+                    if sys.platform == "win32" and comm is not None and tensor.is_cuda:
+                        comm.broadcast_tensor(tensor, src)
                         tensor_dict[key] = tensor
                         continue
                     if tensor.is_cpu:
@@ -1231,6 +1293,8 @@ class GroupCoordinator:
         self._reap_completed_isends()
         handles: list[Handle] = [self.isend_object(metadata_list, dst=dst)]
 
+        if sys.platform == "win32":
+            comm = get_windows_pynccl(self)
         sent_tensors: list[torch.Tensor] = []
         for key, tensor in zip(tensor_keys, tensor_list):
             if tensor.numel() == 0:
@@ -1241,12 +1305,15 @@ class GroupCoordinator:
             ):
                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
 
-            comm_group = metadata_group if tensor.is_cpu else group
-            handle = torch.distributed.isend(
-                tensor, dst=self.ranks[dst], group=comm_group
-            )
-            if tensor.is_cuda:
-                tensor.record_stream(torch.cuda.current_stream(tensor.device))
+            if sys.platform == "win32" and comm is not None and tensor.is_cuda:
+                handle = comm.isend(tensor, dst)
+            else:
+                comm_group = metadata_group if tensor.is_cpu else group
+                handle = torch.distributed.isend(
+                    tensor, dst=self.ranks[dst], group=comm_group
+                )
+                if tensor.is_cuda:
+                    tensor.record_stream(torch.cuda.current_stream(tensor.device))
             handles.append(handle)
             sent_tensors.append(tensor)
 
@@ -1337,6 +1404,8 @@ class GroupCoordinator:
         metadata_group = self.cpu_group
 
         recv_metadata_list = self.recv_object(src=src)
+        if sys.platform == "win32":
+            comm = get_windows_pynccl(self)
         tensor_dict: dict[str, Any] = {}
         handles: list[Handle] = []
         postprocess: list[Callable[[], None]] = []
@@ -1357,10 +1426,17 @@ class GroupCoordinator:
                     slice_tensor = full_tensor.reshape(all_gather_size, -1)[
                         all_gather_rank
                     ]
-                    comm_group = metadata_group if slice_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        slice_tensor, src=self.ranks[src], group=comm_group
-                    )
+                    if (
+                        sys.platform == "win32"
+                        and comm is not None
+                        and slice_tensor.is_cuda
+                    ):
+                        handle = comm.irecv(slice_tensor, src)
+                    else:
+                        comm_group = metadata_group if slice_tensor.is_cpu else group
+                        handle = torch.distributed.irecv(
+                            slice_tensor, src=self.ranks[src], group=comm_group
+                        )
                     handles.append(handle)
 
                     def _postprocess(
@@ -1377,10 +1453,17 @@ class GroupCoordinator:
                     postprocess.append(_postprocess)
                     tensor_dict[key] = slice_tensor
                 else:
-                    comm_group = metadata_group if full_tensor.is_cpu else group
-                    handle = torch.distributed.irecv(
-                        full_tensor, src=self.ranks[src], group=comm_group
-                    )
+                    if (
+                        sys.platform == "win32"
+                        and comm is not None
+                        and full_tensor.is_cuda
+                    ):
+                        handle = comm.irecv(full_tensor, src)
+                    else:
+                        comm_group = metadata_group if full_tensor.is_cpu else group
+                        handle = torch.distributed.irecv(
+                            full_tensor, src=self.ranks[src], group=comm_group
+                        )
                     handles.append(handle)
                     tensor_dict[key] = full_tensor
             else:
@@ -1894,6 +1977,11 @@ def init_distributed_environment(
     backend: str = "nccl",
     timeout: timedelta | None = None,
 ):
+    if sys.platform == "win32":
+        requested_nccl = any(
+            part.strip() in ("nccl", "cuda:nccl")
+            for part in str(backend).lower().split(",")
+        )
     logger.debug(
         "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
         world_size,
@@ -2004,7 +2092,9 @@ def init_distributed_environment(
             store = torch.distributed.FileStore(
                 distributed_init_method.removeprefix("file://"), world_size
             )
-        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+        if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and (
+            sys.platform != "win32" or backend != "gloo"
+        ):
             # split_group needs local_rank early to compute device_id for
             # the eager init. local_rank is not available in torch
             # ProcessGroup, see https://github.com/pytorch/pytorch/issues/122816
@@ -2044,8 +2134,17 @@ def init_distributed_environment(
                 raise RuntimeError(
                     "Elastic EP is not yet supported with multi-node TP/PP"
                 )
+    elif sys.platform == "win32" and not torch.distributed.is_backend_available(
+        backend
+    ):
+        # An external launcher may have already initialized the Gloo world.
+        backend = "gloo"
 
-    if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP and torch.accelerator.is_available():
+    if (
+        envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP
+        and (sys.platform != "win32" or backend != "gloo")
+        and torch.accelerator.is_available()
+    ):
         _validate_default_pg_for_split_group()
 
     # set the local rank
@@ -2059,10 +2158,14 @@ def init_distributed_environment(
     global _WORLD, _NODE_COUNT, _INNER_DP_WORLD
     if enable_elastic_ep:
         _init_elastic_ep_world(config, local_rank, backend, rank, world_size)
+        if sys.platform == "win32" and requested_nccl:
+            _check_windows_nccl(get_world_group())
         return
     if _WORLD is None:
         ranks = list(range(torch.distributed.get_world_size()))
         _WORLD = init_world_group(ranks, local_rank, backend)
+        if sys.platform == "win32" and requested_nccl:
+            _check_windows_nccl(_WORLD)
         if config is not None and config.parallel_config.nnodes > 1:
             _NODE_COUNT = config.parallel_config.nnodes
         else:
@@ -2697,6 +2800,8 @@ def in_the_same_node_as(
 
     magic_message = b"magic_message"
     shm = None
+    # Windows destroys the mapping when the last handle closes.
+    defer_close = sys.platform == "win32" and rank == source_rank
 
     try:
         with contextlib.suppress(OSError):
@@ -2736,13 +2841,17 @@ def in_the_same_node_as(
     except Exception as e:
         logger.error("Error ignored in is_in_the_same_node: %s", e)
     finally:
-        if shm:
+        if shm and not defer_close:
             shm.close()
 
-    if isinstance(pg, ProcessGroup):
-        torch.distributed.barrier(group=pg)
-    else:
-        pg.barrier()
+    try:
+        if isinstance(pg, ProcessGroup):
+            torch.distributed.barrier(group=pg)
+        else:
+            pg.barrier()
+    finally:
+        if defer_close and shm:
+            shm.close()
 
     # clean up the shared memory segment
     with contextlib.suppress(OSError):

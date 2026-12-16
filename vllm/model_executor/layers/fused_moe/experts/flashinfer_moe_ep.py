@@ -9,6 +9,7 @@ combines in one launch, so it is paired with a pass-through prepare/finalize.
 from __future__ import annotations
 
 import math
+import sys
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -43,6 +44,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
     require_finite_positive_scales,
 )
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -292,9 +296,14 @@ def sm107_nvfp4_epilogue(
     amax = torch.where(finite, amax, torch.full_like(amax, math.inf))
     ep_group = get_ep_group()
     if ep_group.world_size > 1:
-        torch.distributed.all_reduce(
-            amax, op=torch.distributed.ReduceOp.MAX, group=ep_group.device_group
-        )
+        if sys.platform == "win32":
+            communication_op.all_reduce_inplace(
+                amax, ep_group, torch.distributed.ReduceOp.MAX
+            )
+        else:
+            torch.distributed.all_reduce(
+                amax, op=torch.distributed.ReduceOp.MAX, group=ep_group.device_group
+            )
     w13_amax, w2_amax = amax.tolist()
     if not (0.0 < w13_amax < math.inf and 0.0 < w2_amax < math.inf):
         raise ValueError(

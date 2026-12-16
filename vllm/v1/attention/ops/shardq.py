@@ -16,6 +16,7 @@ one Triton kernel, or fall back to NCCL when the TP group has no symmetric
 memory.
 """
 
+import sys
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -30,6 +31,9 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 logger = init_logger(__name__)
 
@@ -328,13 +332,22 @@ def _all_to_all(
     recv_counts: list[int] | None,
 ) -> None:
     # Exchange bytes: NCCL may lack the dtype (e.g. fp8).
-    dist.all_to_all_single(
-        recv.view(torch.uint8),
-        send.view(torch.uint8),
-        output_split_sizes=recv_counts,
-        input_split_sizes=send_counts,
-        group=get_tp_group().device_group,
-    )
+    if sys.platform == "win32":
+        communication_op.all_to_all_into(
+            recv.view(torch.uint8),
+            send.view(torch.uint8),
+            get_tp_group(),
+            output_split_sizes=recv_counts,
+            input_split_sizes=send_counts,
+        )
+    else:
+        dist.all_to_all_single(
+            recv.view(torch.uint8),
+            send.view(torch.uint8),
+            output_split_sizes=recv_counts,
+            input_split_sizes=send_counts,
+            group=get_tp_group().device_group,
+        )
 
 
 def shard_q(

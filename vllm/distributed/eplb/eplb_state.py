@@ -25,6 +25,7 @@ MoE layer. If we have 32 EP ranks, then each GPU will hold 288 / 32 = 9 local
 physical experts.
 """
 
+import sys
 import threading
 import time
 from collections import deque
@@ -62,6 +63,9 @@ from .rebalance_execute import (
     move_from_buffer,
     rearrange_expert_weights_inplace,
 )
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 logger = init_logger(__name__)
 
@@ -1255,13 +1259,22 @@ class EplbState:
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:
         """All-reduce a list of tensors."""
-        ep_group = get_ep_group().device_group
-        if len(tensor_list) == 1:
-            all_reduce(tensor_list[0], group=ep_group)
-            return tensor_list
+        if sys.platform == "win32":
+            ep_group = get_ep_group()
+            if len(tensor_list) == 1:
+                communication_op.all_reduce_inplace(tensor_list[0], ep_group)
+                return tensor_list
 
-        flat = torch.cat([tensor.flatten() for tensor in tensor_list])
-        all_reduce(flat, group=ep_group)
+            flat = torch.cat([tensor.flatten() for tensor in tensor_list])
+            communication_op.all_reduce_inplace(flat, ep_group)
+        else:
+            ep_group = get_ep_group().device_group
+            if len(tensor_list) == 1:
+                all_reduce(tensor_list[0], group=ep_group)
+                return tensor_list
+
+            flat = torch.cat([tensor.flatten() for tensor in tensor_list])
+            all_reduce(flat, group=ep_group)
         sizes = [tensor.numel() for tensor in tensor_list]
         return [
             chunk.view_as(tensor)

@@ -6,6 +6,7 @@ import gc
 import io
 import pickle
 import random
+import sys
 import threading
 import time
 import weakref
@@ -275,7 +276,10 @@ def worker_fn_test_idle_to_busy():
     )
 
     message1 = "hello world"
-    message2 = np.random.randint(1, 100, 100)
+    if sys.platform == "win32":
+        message2 = np.random.default_rng(42).integers(1, 100, 100)
+    else:
+        message2 = np.random.randint(1, 100, 100)
     with mock.patch.object(
         message_queue._spin_condition, "wait", wraps=message_queue._spin_condition.wait
     ) as wrapped_wait:

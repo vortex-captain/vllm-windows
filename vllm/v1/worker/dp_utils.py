@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
@@ -16,6 +17,9 @@ from vllm.v1.worker.ubatch_utils import (
     check_ubatch_thresholds,
     is_last_ubatch_empty,
 )
+
+if sys.platform == "win32":
+    from vllm.distributed import communication_op
 
 logger = init_logger(__name__)
 
@@ -72,7 +76,10 @@ def _run_ar(
     tensor_cpu[2][dp_rank] = 1 if should_ubatch else 0
     tensor_cpu[3][dp_rank] = cudagraph_mode
     tensor = tensor_cpu.to(device, non_blocking=True)
-    dist.all_reduce(tensor, group=group)
+    if sys.platform == "win32" and tensor.is_cuda:
+        communication_op.all_reduce_inplace(tensor, get_dp_group())
+    else:
+        dist.all_reduce(tensor, group=group)
     return tensor
 
 
