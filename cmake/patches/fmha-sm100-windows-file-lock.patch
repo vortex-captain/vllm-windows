@@ -264,10 +264,34 @@ index 6f45281..05e6dda 100644
      )
      logger.info(
 diff --git a/python/fmha_sm100/decode_q8kv4/jit.py b/python/fmha_sm100/decode_q8kv4/jit.py
-index 4a2f162..93ee449 100644
+index 4a2f162..eb36ff3 100644
 --- a/python/fmha_sm100/decode_q8kv4/jit.py
 +++ b/python/fmha_sm100/decode_q8kv4/jit.py
-@@ -144,6 +144,14 @@ rule nvcc_link
+@@ -31,6 +31,23 @@ _CSRC = _ROOT / "csrc"
+ _TEMPLATES = _CSRC / "templates"
+ _SOURCES = _CSRC / "src"
+ _SM100_INCLUDE = _CSRC / "include/sm100"
++
++# Windows: without /Zc:__cplusplus MSVC reports __cplusplus as 199711, so cuda.h drops CUtensorMap's alignas
++# and a tensor map passed in the kernel parameters is only 8-byte aligned; TMA needs 64, and the launch fails
++# with cudaErrorMisalignedAddress. cuda.h's alignas(128) in turn makes MSVC reject the by-value parameters
++# (C2719 in nvcc's host stub), so, like fmha_sm100/jit.py, use the packaged cuda.h overlay (alignas(64) under
++# MSVC, for host and device alike) together with the flag.
++
++
++def _windows_cuda_flags() -> list[str]:
++    if os.name != "nt":
++        return []
++    overlay = _ROOT.parent / "csrc" / "include_overlay"
++    if not (overlay / "cuda.h").is_file():
++        raise RuntimeError("Missing packaged CUDA overlay; rebuild Windows vLLM")
++    return ["-Xcompiler", "/Zc:__cplusplus", f'-I"{overlay}"']
++
++
+ _SPARSE_VARIANTS = {
+     False: "decode_attention_q8kv4",
+     True: "decode_attention_q8kv4_split",
+@@ -144,6 +161,14 @@ rule nvcc_link
    description = Linking $out
  """
  
@@ -282,16 +306,17 @@ index 4a2f162..93ee449 100644
  
  def _recipe(name: str, nvcc_flags: str, templates=(), **key) -> _jit_cache.Recipe:
      """One library's cache recipe (compiler, flags, build rules, ``key``); the files it compiles
-@@ -202,7 +210,7 @@ def _nvcc_flags(dequant_mode: str, arch: str, block_scale_shift: int = 0) -> str
+@@ -202,7 +227,8 @@ def _nvcc_flags(dequant_mode: str, arch: str, block_scale_shift: int = 0) -> str
          "-Xptxas",
          "-O3",
          "-Xcompiler",
 -        "-fPIC",
 +        "/Zc:preprocessor" if os.name == "nt" else "-fPIC",
++        *_windows_cuda_flags(),
      ]
      return " ".join(flags)
  
-@@ -235,8 +243,11 @@ def _write_ninja(
+@@ -235,8 +261,11 @@ def _write_ninja(
  ) -> None:
      nvcc = _cuda_home() / "bin/nvcc"
      objects = [cache_dir / f"source_{index}.o" for index in range(len(sources))]
@@ -304,7 +329,7 @@ index 4a2f162..93ee449 100644
          for obj, source in zip(objects, sources, strict=True)
      )
      content = f"""ninja_required_version = 1.5
-@@ -246,7 +257,7 @@ nvcc_flags = {_nvcc_flags(dequant_mode, arch, block_scale_shift)}
+@@ -246,7 +275,7 @@ nvcc_flags = {_nvcc_flags(dequant_mode, arch, block_scale_shift)}
  
  {_NINJA_RULES}
  {builds}
@@ -374,21 +399,56 @@ index c4ecfc4..36ab68b 100644
          _jit_cache.run_ninja(build_dir, label, jobs=jobs)
          return library
 diff --git a/python/fmha_sm100/prefill_q8kv4/jit.py b/python/fmha_sm100/prefill_q8kv4/jit.py
-index e19e167..010128e 100644
+index e19e167..572d202 100644
 --- a/python/fmha_sm100/prefill_q8kv4/jit.py
 +++ b/python/fmha_sm100/prefill_q8kv4/jit.py
-@@ -196,7 +196,9 @@ class JitSpec:
+@@ -46,6 +46,22 @@ _TEMPLATES = _CSRC / "templates"
+ # shift is its own extension so caches whose products already fit pay nothing.
+ MAX_BLOCK_SCALE_SHIFT = 7
+ 
++# Windows: without /Zc:__cplusplus MSVC reports __cplusplus as 199711, so cuda.h drops CUtensorMap's alignas
++# and a tensor map passed in the kernel parameters is only 8-byte aligned; TMA needs 64, and the launch fails
++# with cudaErrorMisalignedAddress. cuda.h's alignas(128) in turn makes MSVC reject the by-value parameters
++# (C2719 in nvcc's host stub), so, like fmha_sm100/jit.py, use the packaged cuda.h overlay (alignas(64) under
++# MSVC, for host and device alike) together with the flag.
++
++
++def _windows_cuda_overlay() -> list[str]:
++    """The cuda.h overlay directory on Windows; torch puts extra_include_paths before its CUDA include."""
++    if os.name != "nt":
++        return []
++    overlay = _ROOT.parent / "csrc" / "include_overlay"
++    if not (overlay / "cuda.h").is_file():
++        raise RuntimeError("Missing packaged CUDA overlay; rebuild Windows vLLM")
++    return [str(overlay)]
++
+ 
+ @lru_cache(maxsize=1)
+ def _cuda_version() -> tuple[int, int]:
+@@ -165,7 +181,7 @@ class JitSpec:
+                 str(_API / "locality_domains.cu"),
+                 str(cache_dir / "prefill_attention_inst.cu"),
+             ],
+-            "extra_include_paths": [
++            "extra_include_paths": _windows_cuda_overlay() + [
+                 str(path)
+                 for path in (
+                     _API,
+@@ -195,8 +211,12 @@ class JitSpec:
+                 # The kernel is launched with programmatic stream serialization (PDL); without
                  # this define CUTLASS compiles griddepcontrol.wait / launch_dependents out.
                  "-DCUTLASS_ENABLE_GDC_FOR_SM100",
-             ],
--            "extra_ldflags": ["-lcuda", f"-Wl,-rpath,{_cuda_home() / 'lib64'}"],
++                # Keeps cuda.h's CUtensorMap alignas under MSVC (see _windows_cuda_overlay).
++                *(["-Xcompiler", "/Zc:__cplusplus"] if os.name == "nt" else []),
++            ],
 +            "extra_ldflags": ["cuda.lib"] if os.name == "nt" else [
 +                "-lcuda", f"-Wl,-rpath,{_cuda_home() / 'lib64'}"
-+            ],
+             ],
+-            "extra_ldflags": ["-lcuda", f"-Wl,-rpath,{_cuda_home() / 'lib64'}"],
          }
  
      def recipe(self) -> _jit_cache.Recipe:
-@@ -234,7 +236,7 @@ class JitSpec:
+@@ -234,7 +254,7 @@ class JitSpec:
  
          def builder(cache_dir: Path) -> Path:
              built["module"] = self._compile(cache_dir)
