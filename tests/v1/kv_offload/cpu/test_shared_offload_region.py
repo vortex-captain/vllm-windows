@@ -2282,3 +2282,70 @@ def test_windows_numa_node_placement_and_validation(iid, monkeypatch):
             cpu_page_size=PAGE_SIZE,
             numa_node=9999,
         )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows parallel prefault")
+def test_windows_parallel_prefault_faults_target_pages_and_preserves_bytes(
+    iid, monkeypatch
+):
+    """Windows parallel prefaulting coalesces contiguous slots, faults every
+    target page, leaves pages outside the range unfaulted, and preserves bytes."""
+    # Lower the threshold so the test exercises the parallel path quickly.
+    monkeypatch.setattr(
+        region_module, "_WINDOWS_PARALLEL_POPULATE_MIN_BYTES", 8 * PAGE_SIZE
+    )
+    pool_workers: list[int] = []
+    real_pool = region_module.concurrent.futures.ThreadPoolExecutor
+
+    def spy_pool(*args, **kwargs):
+        pool_workers.append(kwargs.get("max_workers", args[0] if args else 0))
+        return real_pool(*args, **kwargs)
+
+    monkeypatch.setattr(
+        region_module.concurrent.futures, "ThreadPoolExecutor", spy_pool
+    )
+    # 1) Single-worker private region coalesces all 16 chunks into one range.
+    priv = SharedOffloadRegion(
+        engine_id=f"{iid}-priv",
+        num_chunks=16,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        private=True,
+        populate=False,
+    )
+    try:
+        assert priv.prefault_ranges() == [(0, 16 * PAGE_SIZE)]
+        # Pre-write sentinel bytes at the start of pages 0, 5, 11.
+        buf = _raw_buffer(priv.mmap_obj)
+        buf[0] = 0x5A
+        buf[5 * PAGE_SIZE] = 0xA5
+        buf[11 * PAGE_SIZE] = 0x3C
+        # Prefault only the first 12 pages via the parallel path.
+        priv.prefault(0, 12 * PAGE_SIZE)
+        assert pool_workers and pool_workers[-1] >= 2
+        res = _page_residency(priv.mmap_obj, 16 * PAGE_SIZE)
+        assert all(res[:12]), "all target pages must be resident"
+        assert not any(res[12:]), "pages outside target range must stay unfaulted"
+        assert buf[0] == 0x5A
+        assert buf[5 * PAGE_SIZE] == 0xA5
+        assert buf[11 * PAGE_SIZE] == 0x3C
+    finally:
+        priv.cleanup()
+
+    # 2) Multi-worker strided ranked region faults only this rank's slots.
+    strided = SharedOffloadRegion(
+        engine_id=f"{iid}-strided",
+        num_chunks=10,
+        rank=1,
+        kv_bytes_per_chunk=2 * PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        populate=True,
+    )
+    try:
+        assert len(pool_workers) >= 2 and pool_workers[-1] >= 2
+        res = _page_residency(strided.mmap_obj, strided.total_size_bytes)
+        expected = [i % 2 == 1 for i in range(20)]
+        assert res == expected
+    finally:
+        strided.cleanup()

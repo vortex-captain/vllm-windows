@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import concurrent.futures
 import contextlib
 import ctypes
 import errno
@@ -96,12 +97,94 @@ def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> No
         ) from e
 
 
+_WINDOWS_PARALLEL_POPULATE_MIN_BYTES = 16 << 20
+_WINDOWS_PARALLEL_POPULATE_MAX_THREADS = 8
+
+
+def _coalesce_ranges(
+    ranges: Iterator[tuple[int, int]],
+) -> Iterator[tuple[int, int]]:
+    """Merge adjacent (offset, length) ranges."""
+    cur_offset: int | None = None
+    cur_length = 0
+    for offset, length in ranges:
+        if length <= 0:
+            continue
+        if cur_offset is None:
+            cur_offset, cur_length = offset, length
+        elif cur_offset + cur_length == offset:
+            cur_length += length
+        else:
+            yield cur_offset, cur_length
+            cur_offset, cur_length = offset, length
+    if cur_offset is not None:
+        yield cur_offset, cur_length
+
+
+def _populate_write_ranges(
+    mmap_obj: mmap.mmap, ranges: list[tuple[int, int]]
+) -> None:
+    """Touch one byte per page across disjoint ranges, in parallel on Windows."""
+    if not ranges:
+        return
+    arr = np.frombuffer(getattr(mmap_obj, "buffer", mmap_obj), dtype=np.uint8)
+    page = mmap.PAGESIZE
+    total_bytes = sum(length for _, length in ranges)
+    cpu_count = os.cpu_count() or 1
+    if (
+        sys.platform != "win32"
+        or cpu_count <= 1
+        or total_bytes < _WINDOWS_PARALLEL_POPULATE_MIN_BYTES
+    ):
+        for offset, length in ranges:
+            arr[offset : offset + length : page] |= 0
+        return
+
+    per_thread_floor = max(page, _WINDOWS_PARALLEL_POPULATE_MIN_BYTES // 4)
+    num_threads = min(
+        _WINDOWS_PARALLEL_POPULATE_MAX_THREADS,
+        cpu_count,
+        max(1, total_bytes // per_thread_floor),
+    )
+    if num_threads <= 1:
+        for offset, length in ranges:
+            arr[offset : offset + length : page] |= 0
+        return
+
+    if len(ranges) == 1:
+        offset, length = ranges[0]
+        pages = cdiv(length, page)
+        per_thread = cdiv(pages, num_threads) * page
+        slices: list[list[tuple[int, int]]] = [
+            [(s, min(per_thread, offset + length - s))]
+            for s in range(offset, offset + length, per_thread)
+        ]
+    else:
+        slices = [[] for _ in range(num_threads)]
+        for i, item in enumerate(ranges):
+            slices[i % num_threads].append(item)
+        slices = [s for s in slices if s]
+
+    def _touch(batch: list[tuple[int, int]]) -> None:
+        for s_off, s_len in batch:
+            arr[s_off : s_off + s_len : page] |= 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(slices)) as ex:
+        futures = [ex.submit(_touch, batch) for batch in slices]
+        for fut in futures:
+            fut.result()
+
+
 def _fallback_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
     # Touch one byte per page via a read-modify-write so existing bytes are
     # preserved — a peer worker may have already written KV data into this
     # shared mmap by the time we run on a kernel without MADV_POPULATE_WRITE.
-    arr = np.frombuffer(getattr(mmap_obj, "buffer", mmap_obj), dtype=np.uint8)
-    arr[offset : offset + length : mmap.PAGESIZE] |= 0
+    if length <= 0:
+        return
+    _populate_write_ranges(mmap_obj, [(offset, length)])
+
+
+_DEFAULT_FALLBACK_POPULATE_WRITE = _fallback_populate_write
 
 
 def _get_populate_write_fn(
@@ -432,8 +515,15 @@ class SharedOffloadRegion:
                 return
             elif self.rank is not None:
                 populate_fn = _get_populate_write_fn(self.mmap_obj)
-                for offset, length in self.iter_worker_slot_ranges():
-                    populate_fn(self.mmap_obj, offset, length)
+                ranges = list(_coalesce_ranges(self.iter_worker_slot_ranges()))
+                if (
+                    populate_fn is _DEFAULT_FALLBACK_POPULATE_WRITE
+                    and len(ranges) > 1
+                ):
+                    _populate_write_ranges(self.mmap_obj, ranges)
+                else:
+                    for offset, length in ranges:
+                        populate_fn(self.mmap_obj, offset, length)
             else:
                 populate_fn = _get_populate_write_fn(self.mmap_obj)
                 populate_fn(self.mmap_obj, 0, self.total_size_bytes)
@@ -489,6 +579,8 @@ class SharedOffloadRegion:
             start = min(index * share, self.total_size_bytes)
             return [(start, self.total_size_bytes - start), (0, start)]
         if self.rank is not None:
+            if sys.platform == "win32":
+                return list(_coalesce_ranges(self.iter_worker_slot_ranges()))
             return list(self.iter_worker_slot_ranges())
         return [(0, self.total_size_bytes)]
 
