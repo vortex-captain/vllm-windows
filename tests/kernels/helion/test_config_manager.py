@@ -175,15 +175,15 @@ class TestConfigManager:
         # Paths are resolved, so compare with resolved path
         assert manager._base_dir == Path(custom_dir).resolve()
 
-    def test_get_config_file_path(self):
+    def test_get_config_file_path(self, tmp_path: Path):
         """Test getting config file path for a kernel."""
-        manager = ConfigManager(base_dir="/tmp")
+        manager = ConfigManager(base_dir=tmp_path)
 
         dir_path = manager.get_config_file_path("silu_mul_fp8")
-        assert dir_path == Path("/tmp/silu_mul_fp8")
+        assert dir_path == tmp_path.resolve() / "silu_mul_fp8"
 
         file_path = manager.get_config_file_path("silu_mul_fp8", "nvidia_h100")
-        assert file_path == Path("/tmp/silu_mul_fp8/nvidia_h100.json")
+        assert file_path == dir_path / "nvidia_h100.json"
 
     def test_ensure_base_dir_exists(self):
         """Test ensuring base directory exists."""
