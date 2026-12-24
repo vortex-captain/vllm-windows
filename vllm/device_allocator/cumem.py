@@ -11,6 +11,7 @@
 import atexit
 import gc
 import mmap
+import sys
 from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from typing import Any
@@ -137,9 +138,11 @@ class CuMemAllocator:
 
     @staticmethod
     def _create_cpu_backup(size_in_bytes: int) -> torch.Tensor:
-        backup = torch.frombuffer(
-            mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE), dtype=torch.uint8
-        )
+        if sys.platform == "win32":
+            buffer = mmap.mmap(-1, size_in_bytes)
+        else:
+            buffer = mmap.mmap(-1, size_in_bytes, flags=mmap.MAP_PRIVATE)
+        backup = torch.frombuffer(buffer, dtype=torch.uint8)
         if PIN_MEMORY:
             error = libcudart.cudaHostRegister(backup.data_ptr(), size_in_bytes)
             if error:
