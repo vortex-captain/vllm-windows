@@ -28,18 +28,25 @@ class _CrashOnTeardown:
 _keep = _CrashOnTeardown()
 """
 
-FAULT_SIGNALS = (signal.SIGSEGV, signal.SIGBUS, signal.SIGABRT)
 # How py-spy reports that it may not trace a process (no ptrace permission).
 NO_PTRACE = ("Permission denied", "Operation not permitted")
 
 
-def _default_fault_signals():
-    """Give the child default fault signals. An ignored or blocked SIGSEGV
-    survives exec; inherited on some CI pods, it turned the expected crashes into
-    exit 0."""
-    for sig in FAULT_SIGNALS:
-        signal.signal(sig, signal.SIG_DFL)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, FAULT_SIGNALS)
+if sys.platform == "win32":
+    pytestmark = pytest.mark.skip(
+        reason="AMD CI fast-exit tests require POSIX signals and preexec_fn"
+    )
+    _default_fault_signals = None
+else:
+
+    def _default_fault_signals():
+        """Give the child default fault signals. An ignored or blocked SIGSEGV
+        survives exec; inherited on some CI pods, it turned the expected crashes into
+        exit 0."""
+        fault_signals = (signal.SIGSEGV, signal.SIGBUS, signal.SIGABRT)
+        for sig in fault_signals:
+            signal.signal(sig, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, fault_signals)
 
 
 def _run(tmp_path, body, *, plugin=True, env=None, args=()):
