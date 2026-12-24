@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 import functools
+import sys
 import threading
 import time
 from collections import deque
@@ -214,6 +215,25 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
 
 
+def _clip_ranges_to_segments(
+    ranges: Iterator[tuple[int, int]],
+    segments: list[tuple[str, int, int]],
+) -> Iterator[tuple[int, int]]:
+    """Split (offset, size) ranges so none spans two Windows mapping views."""
+    bounds = [(seg_off, seg_off + seg_len) for _, seg_off, seg_len in segments]
+    for offset, size in ranges:
+        end = offset + size
+        for seg_start, seg_end in bounds:
+            if seg_end <= offset:
+                continue
+            if seg_start >= end:
+                break
+            lo = max(offset, seg_start)
+            hi = min(end, seg_end)
+            if hi > lo:
+                yield lo, hi - lo
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -237,15 +257,25 @@ def pin_mmap_region(
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
     rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
     chunk_size = rows_per_chunk * region._row_stride
-    ranges: Iterator[tuple[int, int]] = (
-        (offset, min(chunk_size, total_size - offset))
-        for offset in range(0, total_size, chunk_size)
-    )
+    if sys.platform == "win32" and len(region._segments) > 1:
+        # Keep each cudaHostRegister call inside one Windows MapViewOfFile3 view.
+        ranges: Iterator[tuple[int, int]] = (
+            (offset, min(chunk_size, seg_off + seg_len - offset))
+            for _, seg_off, seg_len in region._segments
+            for offset in range(seg_off, seg_off + seg_len, chunk_size)
+        )
+    else:
+        ranges = (
+            (offset, min(chunk_size, total_size - offset))
+            for offset in range(0, total_size, chunk_size)
+        )
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
     if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
         # Round each slot out to pages; the worker's next slot is a page away.
         ranges = region.iter_worker_slot_ranges()
+        if sys.platform == "win32" and len(region._segments) > 1:
+            ranges = _clip_ranges_to_segments(ranges, region._segments)
     else:
         reason = (
             "whole-region layout requested"

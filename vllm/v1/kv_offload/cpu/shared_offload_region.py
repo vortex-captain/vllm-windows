@@ -24,7 +24,10 @@ from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_offload.cpu.host_register import host_unregister
-from vllm.v1.kv_offload.cpu.windows_mmap import WindowsSharedMapping
+from vllm.v1.kv_offload.cpu.windows_mmap import (
+    WindowsSharedMapping,
+    preferred_numa_node,
+)
 
 logger = init_logger(__name__)
 
@@ -175,6 +178,7 @@ class SharedOffloadRegion:
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
+        numa_node: int | None = None,
     ) -> None:
         assert not private or (barrier is None and populate_shard is None)
         self.page_size = mmap.PAGESIZE
@@ -218,6 +222,7 @@ class SharedOffloadRegion:
                 private,
                 populate,
                 mmap_path,
+                numa_node,
             )
             return
         barriers_remaining = 2 if populate_shard is not None else 1
@@ -372,6 +377,7 @@ class SharedOffloadRegion:
         private: bool = False,
         populate: bool = True,
         mmap_path: str | None = None,
+        numa_node: int | None = None,
     ) -> None:
         self.mmap_path = self._windows_mapping_name(engine_id, mmap_path)
         self._segments = [
@@ -388,8 +394,16 @@ class SharedOffloadRegion:
         barriers_remaining = 2 if populate_shard is not None else 1
 
         try:
+            if numa_node is None:
+                device_index = (
+                    torch.cuda.current_device() if torch.cuda.is_available() else None
+                )
+                numa_node = preferred_numa_node(device_index)
             self.mmap_obj = WindowsSharedMapping(
-                self._segments, creator_memory_check, private=private
+                self._segments,
+                creator_memory_check,
+                private=private,
+                numa_node=numa_node,
             )
             self._creator = self.mmap_obj.created
             if private and self._creator:

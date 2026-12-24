@@ -14,6 +14,87 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
+_MEM_EXTENDED_PARAMETER_NUMA_NODE = 2
+
+
+class _MemExtendedParameter(ctypes.Structure):
+    _fields_ = [
+        ("type_and_reserved", ctypes.c_uint64),
+        ("value", ctypes.c_uint64),
+    ]
+
+
+class _GroupAffinity(ctypes.Structure):
+    _fields_ = [
+        ("Mask", ctypes.c_size_t),
+        ("Group", wintypes.WORD),
+        ("Reserved", wintypes.WORD * 3),
+    ]
+
+
+class _ProcessorNumber(ctypes.Structure):
+    _fields_ = [
+        ("Group", wintypes.WORD),
+        ("Number", ctypes.c_ubyte),
+        ("Reserved", ctypes.c_ubyte),
+    ]
+
+
+@functools.cache
+def _numa_api():
+    dll = ctypes.WinDLL("kernel32", use_last_error=True)
+    dll.GetNumaHighestNodeNumber.argtypes = [ctypes.POINTER(wintypes.ULONG)]
+    dll.GetNumaHighestNodeNumber.restype = wintypes.BOOL
+    dll.GetNumaNodeProcessorMaskEx.argtypes = [
+        wintypes.USHORT, ctypes.POINTER(_GroupAffinity)
+    ]
+    dll.GetNumaNodeProcessorMaskEx.restype = wintypes.BOOL
+    dll.GetCurrentProcessorNumberEx.argtypes = [ctypes.POINTER(_ProcessorNumber)]
+    dll.GetCurrentProcessorNumberEx.restype = None
+    dll.GetNumaProcessorNodeEx.argtypes = [
+        ctypes.POINTER(_ProcessorNumber), ctypes.POINTER(wintypes.USHORT)
+    ]
+    dll.GetNumaProcessorNodeEx.restype = wintypes.BOOL
+    return dll
+
+
+def numa_node_has_cpus(node_id: int) -> bool:
+    if node_id < 0 or node_id > 0xFFFF:
+        return False
+    affinity = _GroupAffinity()
+    return bool(
+        _numa_api().GetNumaNodeProcessorMaskEx(node_id, ctypes.byref(affinity))
+        and affinity.Mask != 0
+    )
+
+
+def preferred_numa_node(device_index: int | None = None) -> int | None:
+    """Return a preferred Windows NUMA node on multi-NUMA hosts, else None."""
+    api = _numa_api()
+    highest = wintypes.ULONG()
+    if not api.GetNumaHighestNodeNumber(ctypes.byref(highest)) or highest.value == 0:
+        return None
+    if device_index is not None:
+        try:
+            from vllm.platforms import current_platform
+
+            if hasattr(current_platform, "get_device_numa_node"):
+                node = current_platform.get_device_numa_node(device_index)
+                if node is not None and 0 <= node <= highest.value:
+                    return node
+        except Exception:
+            logger.debug(
+                "GPU NUMA query failed for device %s", device_index, exc_info=True
+            )
+    proc = _ProcessorNumber()
+    api.GetCurrentProcessorNumberEx(ctypes.byref(proc))
+    node_id = wintypes.USHORT()
+    if api.GetNumaProcessorNodeEx(ctypes.byref(proc), ctypes.byref(node_id)):
+        if 0 <= node_id.value <= highest.value:
+            return int(node_id.value)
+    return None
+
+
 @functools.cache
 def _api():
     dll = ctypes.WinDLL("kernelbase", use_last_error=True)
@@ -24,6 +105,9 @@ def _api():
     signatures = {
         "CreateFileMappingW": (
             [handle, pointer, dword, dword, dword, wintypes.LPCWSTR], handle
+        ),
+        "CreateFileMappingNumaW": (
+            [handle, pointer, dword, dword, dword, wintypes.LPCWSTR, dword], handle
         ),
         "OpenFileMappingW": ([dword, wintypes.BOOL, wintypes.LPCWSTR], handle),
         "MapViewOfFile3": (
@@ -113,17 +197,21 @@ class WindowsSharedMapping:
 
     def __init__(
         self,
-        segments: list[tuple[str, int, int]],
+        segments: list[tuple[str | None, int, int]],
         creator_memory_check: Callable[[int], None] | None = None,
         *,
         private: bool = False,
+        numa_node: int | None = None,
     ) -> None:
+        if numa_node is not None and numa_node < 0:
+            raise ValueError(f"Invalid NUMA node: {numa_node}")
         self._handles: list[int] = []
         self._views: list[int] = []
         self._array: ctypes.Array | None = None
         self._finalizer: weakref.finalize | None = None
         self._size = sum(length for _, _, length in segments)
         self.created = False
+        self.numa_node = numa_node
         placeholders = []
         api = _api()
         lock = (
@@ -131,6 +219,8 @@ class WindowsSharedMapping:
             if private
             else _creation_lock(segments[0][0])
         )
+        # Hold the creation lock only while publishing/opening section handles;
+        # process-local address reservation and view mapping run concurrently.
         with lock:
             try:
                 if private:
@@ -151,59 +241,83 @@ class WindowsSharedMapping:
                     if not self.created and index == 0:
                         continue
                     if self.created:
-                        handle = api.CreateFileMappingW(
-                            ctypes.c_void_p(-1), None, 4,
-                            length >> 32, length & 0xFFFFFFFF,
-                            None if private else name,
-                        )
+                        target_name = None if private else name
+                        if numa_node is not None:
+                            handle = api.CreateFileMappingNumaW(
+                                ctypes.c_void_p(-1), None, 4,
+                                length >> 32, length & 0xFFFFFFFF,
+                                target_name, numa_node,
+                            )
+                        else:
+                            handle = api.CreateFileMappingW(
+                                ctypes.c_void_p(-1), None, 4,
+                                length >> 32, length & 0xFFFFFFFF,
+                                target_name,
+                            )
                     else:
                         handle = api.OpenFileMappingW(6, False, name)
                     self._handles.append(_checked(handle))
-
-                # Reserve once, then replace page-aligned pieces without an
-                # unmap/reserve race or a 64-KiB restriction on segment boundaries.
-                base = _checked(api.VirtualAlloc2(
-                    None, None, self._size, 0x42000, 1, None, 0
-                ))  # MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS
-                placeholders.append((base, self._size))
-                for handle, (_, offset, length) in zip(self._handles, segments):
-                    address = base + offset
-                    remaining = self._size - offset
-                    if length < remaining:
-                        _checked(api.VirtualFree(address, length, 0x8002))
-                        placeholders.remove((address, remaining))
-                        placeholders.extend([
-                            (address, length), (address + length, remaining - length)
-                        ])  # MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER splits it.
-                    mapped = _checked(api.MapViewOfFile3(
-                        handle, ctypes.c_void_p(-1), address, 0, length,
-                        0x4000, 4, None, 0,
-                    ))  # MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE
-                    self._views.append(mapped)
-                    if mapped != address:
-                        raise OSError("Section was not mapped at its reserved address")
-                    placeholders.remove((address, length))
-                self._array = (ctypes.c_ubyte * self._size).from_address(base)
-                self._finalizer = weakref.finalize(
-                    self._array, _release_mapping, self._views, self._handles
-                )
-                # Let process teardown reclaim live exports rather than unmap
-                # memory out from under native users during Python atexit.
-                self._finalizer.atexit = False
             except BaseException:
                 try:
-                    _release_mapping(self._views, self._handles)
+                    _close_handles(self._handles)
                 except OSError:
                     logger.warning(
-                        "Failed to release partial offload mapping", exc_info=True
+                        "Failed to release partial offload handles", exc_info=True
                     )
-                for address, _ in placeholders:
-                    if not api.VirtualFree(address, 0, 0x8000):
-                        logger.warning(
-                            "Failed to release offload placeholder: %s",
-                            ctypes.WinError(ctypes.get_last_error()),
-                        )
                 raise
+
+        ext_param = (
+            _MemExtendedParameter(_MEM_EXTENDED_PARAMETER_NUMA_NODE, numa_node)
+            if numa_node is not None
+            else None
+        )
+        ext_ptr = ctypes.byref(ext_param) if ext_param is not None else None
+        ext_count = 1 if ext_param is not None else 0
+        try:
+            # Reserve once, then replace page-aligned pieces without an
+            # unmap/reserve race or a 64-KiB restriction on segment boundaries.
+            base = _checked(api.VirtualAlloc2(
+                None, None, self._size, 0x42000, 1, None, 0
+            ))  # MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS
+            placeholders.append((base, self._size))
+            for handle, (_, offset, length) in zip(self._handles, segments):
+                address = base + offset
+                remaining = self._size - offset
+                if length < remaining:
+                    _checked(api.VirtualFree(address, length, 0x8002))
+                    placeholders.remove((address, remaining))
+                    placeholders.extend([
+                        (address, length), (address + length, remaining - length)
+                    ])  # MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER splits it.
+                mapped = _checked(api.MapViewOfFile3(
+                    handle, ctypes.c_void_p(-1), address, 0, length,
+                    0x4000, 4, ext_ptr, ext_count,
+                ))  # MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE
+                self._views.append(mapped)
+                if mapped != address:
+                    raise OSError("Section was not mapped at its reserved address")
+                placeholders.remove((address, length))
+            self._array = (ctypes.c_ubyte * self._size).from_address(base)
+            self._finalizer = weakref.finalize(
+                self._array, _release_mapping, self._views, self._handles
+            )
+            # Let process teardown reclaim live exports rather than unmap
+            # memory out from under native users during Python atexit.
+            self._finalizer.atexit = False
+        except BaseException:
+            try:
+                _release_mapping(self._views, self._handles)
+            except OSError:
+                logger.warning(
+                    "Failed to release partial offload mapping", exc_info=True
+                )
+            for address, _ in placeholders:
+                if not api.VirtualFree(address, 0, 0x8000):
+                    logger.warning(
+                        "Failed to release offload placeholder: %s",
+                        ctypes.WinError(ctypes.get_last_error()),
+                    )
+            raise
 
     @property
     def buffer(self) -> memoryview:

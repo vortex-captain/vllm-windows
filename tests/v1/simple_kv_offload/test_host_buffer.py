@@ -78,3 +78,16 @@ def test_hugepage_buffer_fails_closed_when_pool_is_short(free_hugepages, page):
         pytest.skip(f"no {page >> 20} MiB hugepage pool")
     with pytest.raises(RuntimeError, match="Cannot map"):
         alloc_host_buffer((free + 1) * page, page)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NUMA host buffer")
+def test_windows_alloc_host_buffer_with_numa_node():
+    buf = alloc_host_buffer(mmap.PAGESIZE + 1, numa_node=0)
+    assert buf.nbytes == 2 * mmap.PAGESIZE
+    assert buf.count_nonzero().item() == 0
+    buf.fill_(19)
+    assert (buf == 19).all().item()
+
+    with pytest.raises(RuntimeError, match="Cannot allocate"):
+        alloc_host_buffer(mmap.PAGESIZE, numa_node=9999)
+

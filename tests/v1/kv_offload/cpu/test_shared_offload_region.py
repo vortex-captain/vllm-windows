@@ -1359,6 +1359,68 @@ def test_pin_mmap_region_registers_row_aligned_chunks(
     ]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows view boundaries")
+def test_pin_mmap_region_respects_windows_segment_boundaries(
+    iid, host_register, monkeypatch
+):
+    """Windows cudaHostRegister calls must stay inside a single MapViewOfFile3
+    view, both for whole-region and single-chunk worker-slot pinning."""
+    register, unregister = host_register
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=5,
+        rank=0,
+        kv_bytes_per_chunk=2 * PAGE_SIZE,
+        cpu_page_size=2 * PAGE_SIZE,
+        num_segments=3,
+    )
+    try:
+        # 3 segments of lengths [4, 4, 2] pages; cap=6 pages would cross seg 0->1.
+        gpu_worker.pin_mmap_region(region, max_chunk_bytes=6 * PAGE_SIZE)
+        base = region._base.data_ptr()
+        assert register.call_args_list == [
+            call(base, 4 * PAGE_SIZE),
+            call(base + 4 * PAGE_SIZE, 4 * PAGE_SIZE),
+            call(base + 8 * PAGE_SIZE, 2 * PAGE_SIZE),
+        ]
+        assert region.is_pinned
+    finally:
+        region.cleanup()
+    assert unregister.call_args_list == [
+        call(base + 8 * PAGE_SIZE),
+        call(base + 4 * PAGE_SIZE),
+        call(base),
+    ]
+
+    # Single-chunk multi-segment worker_slot_only clips the slot at segment edges.
+    register.reset_mock()
+    unregister.reset_mock()
+    huge_page = 2 << 20
+    pool_bytes = 5 * huge_page
+    slot_bytes = 3 * huge_page
+    monkeypatch.setattr(gpu_worker, "MIN_HOST_REGISTER_SAVED_BYTES", PAGE_SIZE)
+    region2 = SharedOffloadRegion(
+        engine_id=f"{iid}-slot",
+        num_chunks=1,
+        rank=0,
+        kv_bytes_per_chunk=pool_bytes,
+        cpu_page_size=slot_bytes,
+        num_segments=3,
+        populate=False,
+    )
+    try:
+        gpu_worker.pin_mmap_region(region2, worker_slot_only=True)
+        base2 = region2._base.data_ptr()
+        # Segments are [2*2MiB, 2*2MiB, 1*2MiB]; slot [0, 3*2MiB) splits at 2*2MiB.
+        assert register.call_args_list == [
+            call(base2, 2 * huge_page),
+            call(base2 + 2 * huge_page, huge_page),
+        ]
+    finally:
+        region2.cleanup()
+
+
 def test_pin_mmap_region_paces_and_caps_chunks(iid, host_register, monkeypatch):
     """Paced pinning sleeps after each registration for pace x its duration,
     and max_chunk_bytes caps chunks at whole rows."""
@@ -2124,3 +2186,99 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not _backing_exists(_backing_name(iid))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows mapping internals")
+def test_windows_mapping_runs_view_map_outside_creation_lock(iid, monkeypatch):
+    """MapViewOfFile3 must run after releasing the named creation mutex so
+    joining workers map views concurrently."""
+    api = _native_api()
+    original_map = api.MapViewOfFile3
+    mutex_name = _backing_name(iid) + ".init"
+    lock_free_during_map: list[bool] = []
+
+    def check_lock_released(*args):
+        result: list[bool] = []
+
+        def probe():
+            handle = api.CreateMutexW(None, False, mutex_name)
+            try:
+                status = api.WaitForSingleObject(handle, 0)
+                if status == 0:
+                    api.ReleaseMutex(handle)
+                    result.append(True)
+                else:
+                    result.append(False)
+            finally:
+                api.CloseHandle(handle)
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(timeout=5)
+        lock_free_during_map.append(result == [True])
+        return original_map(*args)
+
+    monkeypatch.setattr(api, "MapViewOfFile3", check_lock_released)
+    region = _make_region(iid)
+    try:
+        assert lock_free_during_map == [True]
+    finally:
+        region.cleanup()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NUMA placement")
+def test_windows_numa_node_placement_and_validation(iid, monkeypatch):
+    """Windows NUMA placement maps sections on a valid node and rejects
+    invalid or negative node IDs."""
+    from vllm.v1.kv_offload.cpu import windows_mmap
+
+    assert windows_mmap.numa_node_has_cpus(0) is True
+    assert windows_mmap.numa_node_has_cpus(9999) is False
+
+    api = _native_api()
+    numa_calls: list[int] = []
+    original_numa_create = api.CreateFileMappingNumaW
+
+    def record_numa_create(*args):
+        numa_calls.append(args[-1])
+        return original_numa_create(*args)
+
+    monkeypatch.setattr(api, "CreateFileMappingNumaW", record_numa_create)
+    region = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=2,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        numa_node=0,
+    )
+    try:
+        assert numa_calls == [0]
+        assert region.mmap_obj is not None
+        assert region.mmap_obj.numa_node == 0
+        view = region.create_next_worker_view(PAGE_SIZE)
+        view.fill_(11)
+        assert (view == 11).all()
+        del view
+    finally:
+        region.cleanup()
+
+    with pytest.raises(ValueError, match="Invalid NUMA node"):
+        SharedOffloadRegion(
+            engine_id=f"{iid}-neg",
+            num_chunks=1,
+            rank=0,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            numa_node=-1,
+        )
+
+    with pytest.raises(OSError):
+        SharedOffloadRegion(
+            engine_id=f"{iid}-bad",
+            num_chunks=1,
+            rank=0,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            numa_node=9999,
+        )

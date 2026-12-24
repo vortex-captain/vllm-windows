@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
@@ -951,6 +952,10 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
     def _numa_node_has_cpus(cls, node_id: int) -> bool:
         """Check whether a NUMA node has any CPUs assigned to it."""
+        if sys.platform == "win32":
+            from vllm.v1.kv_offload.cpu.windows_mmap import numa_node_has_cpus
+
+            return numa_node_has_cpus(node_id)
         from pathlib import Path
 
         cpulist_file = Path(f"/sys/devices/system/node/node{node_id}/cpulist")
