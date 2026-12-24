@@ -57,10 +57,7 @@ def alloc_host_buffer(
         )
 
         if numa_node is None:
-            device_index = (
-                torch.cuda.current_device() if torch.cuda.is_available() else None
-            )
-            numa_node = preferred_numa_node(device_index)
+            numa_node = preferred_numa_node()
         try:
             if numa_node is not None:
                 mapping = WindowsSharedMapping(

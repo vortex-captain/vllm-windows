@@ -5,6 +5,7 @@
 import contextlib
 import ctypes
 import functools
+import threading
 import weakref
 from collections.abc import Callable, Iterator
 from ctypes import wintypes
@@ -13,7 +14,10 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-
+# Serialize process-local VirtualAlloc2/VirtualFree/MapViewOfFile3 calls so
+# threads in one process do not thrash Windows' per-process VAD lock, while
+# separate TP processes still map views concurrently without blocking each other.
+_LOCAL_VIEW_MAP_LOCK = threading.Lock()
 _MEM_EXTENDED_PARAMETER_NUMA_NODE = 2
 
 
@@ -68,29 +72,45 @@ def numa_node_has_cpus(node_id: int) -> bool:
     )
 
 
+@functools.cache
+def _numa_highest_node() -> int:
+    highest = wintypes.ULONG()
+    if not _numa_api().GetNumaHighestNodeNumber(ctypes.byref(highest)):
+        return 0
+    return int(highest.value)
+
+
 def preferred_numa_node(device_index: int | None = None) -> int | None:
     """Return a preferred Windows NUMA node on multi-NUMA hosts, else None."""
-    api = _numa_api()
-    highest = wintypes.ULONG()
-    if not api.GetNumaHighestNodeNumber(ctypes.byref(highest)) or highest.value == 0:
+    highest = _numa_highest_node()
+    if highest == 0:
         return None
+    if device_index is None:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                device_index = torch.cuda.current_device()
+        except Exception:
+            device_index = None
     if device_index is not None:
         try:
             from vllm.platforms import current_platform
 
             if hasattr(current_platform, "get_device_numa_node"):
                 node = current_platform.get_device_numa_node(device_index)
-                if node is not None and 0 <= node <= highest.value:
+                if node is not None and 0 <= node <= highest:
                     return node
         except Exception:
             logger.debug(
                 "GPU NUMA query failed for device %s", device_index, exc_info=True
             )
+    api = _numa_api()
     proc = _ProcessorNumber()
     api.GetCurrentProcessorNumberEx(ctypes.byref(proc))
     node_id = wintypes.USHORT()
     if api.GetNumaProcessorNodeEx(ctypes.byref(proc), ctypes.byref(node_id)):
-        if 0 <= node_id.value <= highest.value:
+        if 0 <= node_id.value <= highest:
             return int(node_id.value)
     return None
 
@@ -274,29 +294,30 @@ class WindowsSharedMapping:
         ext_ptr = ctypes.byref(ext_param) if ext_param is not None else None
         ext_count = 1 if ext_param is not None else 0
         try:
-            # Reserve once, then replace page-aligned pieces without an
-            # unmap/reserve race or a 64-KiB restriction on segment boundaries.
-            base = _checked(api.VirtualAlloc2(
-                None, None, self._size, 0x42000, 1, None, 0
-            ))  # MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS
-            placeholders.append((base, self._size))
-            for handle, (_, offset, length) in zip(self._handles, segments):
-                address = base + offset
-                remaining = self._size - offset
-                if length < remaining:
-                    _checked(api.VirtualFree(address, length, 0x8002))
-                    placeholders.remove((address, remaining))
-                    placeholders.extend([
-                        (address, length), (address + length, remaining - length)
-                    ])  # MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER splits it.
-                mapped = _checked(api.MapViewOfFile3(
-                    handle, ctypes.c_void_p(-1), address, 0, length,
-                    0x4000, 4, ext_ptr, ext_count,
-                ))  # MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE
-                self._views.append(mapped)
-                if mapped != address:
-                    raise OSError("Section was not mapped at its reserved address")
-                placeholders.remove((address, length))
+            with _LOCAL_VIEW_MAP_LOCK:
+                # Reserve once, then replace page-aligned pieces without an
+                # unmap/reserve race or a 64-KiB restriction on segment boundaries.
+                base = _checked(api.VirtualAlloc2(
+                    None, None, self._size, 0x42000, 1, None, 0
+                ))  # MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS
+                placeholders.append((base, self._size))
+                for handle, (_, offset, length) in zip(self._handles, segments):
+                    address = base + offset
+                    remaining = self._size - offset
+                    if length < remaining:
+                        _checked(api.VirtualFree(address, length, 0x8002))
+                        placeholders.remove((address, remaining))
+                        placeholders.extend([
+                            (address, length), (address + length, remaining - length)
+                        ])  # MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER splits it.
+                    mapped = _checked(api.MapViewOfFile3(
+                        handle, ctypes.c_void_p(-1), address, 0, length,
+                        0x4000, 4, ext_ptr, ext_count,
+                    ))  # MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE
+                    self._views.append(mapped)
+                    if mapped != address:
+                        raise OSError("Section was not mapped at its reserved address")
+                    placeholders.remove((address, length))
             self._array = (ctypes.c_ubyte * self._size).from_address(base)
             self._finalizer = weakref.finalize(
                 self._array, _release_mapping, self._views, self._handles
