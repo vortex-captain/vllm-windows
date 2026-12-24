@@ -19,6 +19,24 @@ logger = init_logger(__name__)
 # separate TP processes still map views concurrently without blocking each other.
 _LOCAL_VIEW_MAP_LOCK = threading.Lock()
 _MEM_EXTENDED_PARAMETER_NUMA_NODE = 2
+_MEM_RESERVE_COMMIT_LARGE_PAGES = 0x20003000
+_SE_PRIVILEGE_ENABLED = 0x2
+_TOKEN_ADJUST_PRIVILEGES_QUERY = 0x28
+
+
+class _Luid(ctypes.Structure):
+    _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+
+class _LuidAndAttributes(ctypes.Structure):
+    _fields_ = [("Luid", _Luid), ("Attributes", wintypes.DWORD)]
+
+
+class _TokenPrivileges(ctypes.Structure):
+    _fields_ = [
+        ("PrivilegeCount", wintypes.DWORD),
+        ("Privileges", _LuidAndAttributes * 1),
+    ]
 
 
 class _MemExtendedParameter(ctypes.Structure):
@@ -113,6 +131,105 @@ def preferred_numa_node(device_index: int | None = None) -> int | None:
         if 0 <= node_id.value <= highest:
             return int(node_id.value)
     return None
+
+
+@functools.cache
+def _priv_api():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetLargePageMinimum.restype = ctypes.c_size_t
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.LookupPrivilegeValueW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(_Luid)
+    ]
+    advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+    advapi32.AdjustTokenPrivileges.argtypes = [
+        wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_TokenPrivileges),
+        wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+    return k32, advapi32
+
+
+@functools.cache
+def large_page_minimum() -> int:
+    """Return Windows' large-page size in bytes (typically 2 MiB), or 0."""
+    k32, _ = _priv_api()
+    return int(k32.GetLargePageMinimum())
+
+
+def enable_lock_memory_privilege() -> bool:
+    """Enable SeLockMemoryPrivilege on the current process token if assigned."""
+    k32, advapi32 = _priv_api()
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        k32.GetCurrentProcess(), _TOKEN_ADJUST_PRIVILEGES_QUERY, ctypes.byref(token)
+    ):
+        return False
+    try:
+        luid = _Luid()
+        if not advapi32.LookupPrivilegeValueW(
+            None, "SeLockMemoryPrivilege", ctypes.byref(luid)
+        ):
+            return False
+        tp = _TokenPrivileges()
+        tp.PrivilegeCount = 1
+        tp.Privileges[0].Luid = luid
+        tp.Privileges[0].Attributes = _SE_PRIVILEGE_ENABLED
+        ctypes.set_last_error(0)
+        ok = advapi32.AdjustTokenPrivileges(
+            token, False, ctypes.byref(tp), 0, None, None
+        )
+        return bool(ok and ctypes.get_last_error() == 0)
+    finally:
+        k32.CloseHandle(token)
+
+
+def _release_virtual_alloc(base: int) -> None:
+    if not _api().VirtualFree(base, 0, 0x8000):  # MEM_RELEASE
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def alloc_large_page_buffer(
+    nbytes: int, numa_node: int | None = None
+) -> memoryview:
+    """Allocate a private Windows large-page buffer backed by VirtualAlloc2."""
+    if numa_node is not None and numa_node < 0:
+        raise ValueError(f"Invalid NUMA node: {numa_node}")
+    min_large = large_page_minimum()
+    if min_large <= 0:
+        raise OSError("Windows large pages are not supported on this host")
+    if nbytes <= 0 or nbytes % min_large != 0:
+        raise ValueError(
+            f"Large-page size {nbytes} must be a positive multiple of {min_large}"
+        )
+    if not enable_lock_memory_privilege():
+        raise PermissionError(
+            "SeLockMemoryPrivilege is not granted to this user account. "
+            "Ask an administrator to grant 'Lock pages in memory' "
+            "(SeLockMemoryPrivilege) and sign out/in."
+        )
+    ext_param = (
+        _MemExtendedParameter(_MEM_EXTENDED_PARAMETER_NUMA_NODE, numa_node)
+        if numa_node is not None
+        else None
+    )
+    ext_ptr = ctypes.byref(ext_param) if ext_param is not None else None
+    ext_count = 1 if ext_param is not None else 0
+    base = _checked(_api().VirtualAlloc2(
+        None, None, nbytes, _MEM_RESERVE_COMMIT_LARGE_PAGES, 4, ext_ptr, ext_count
+    ))
+    arr = (ctypes.c_ubyte * nbytes).from_address(base)
+    finalizer = weakref.finalize(arr, _release_virtual_alloc, base)
+    finalizer.atexit = False
+    return memoryview(arr)
 
 
 @functools.cache

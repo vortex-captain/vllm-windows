@@ -49,15 +49,30 @@ def alloc_host_buffer(
     page_size = hugepage_size or mmap.PAGESIZE
     nbytes = round_up(max(nbytes, 1), page_size)
     if sys.platform == "win32":
-        if hugepage_size is not None:
-            raise ValueError("Explicit huge pages are not supported on Windows")
         from vllm.v1.kv_offload.cpu.windows_mmap import (
             WindowsSharedMapping,
+            alloc_large_page_buffer,
+            large_page_minimum,
             preferred_numa_node,
         )
 
         if numa_node is None:
             numa_node = preferred_numa_node()
+        if hugepage_size is not None:
+            min_large = large_page_minimum()
+            if min_large <= 0 or hugepage_size != min_large:
+                raise ValueError(
+                    f"Windows only supports {min_large >> 20} MiB large pages; "
+                    f"got {hugepage_size >> 20} MiB"
+                )
+            try:
+                large_buf = alloc_large_page_buffer(nbytes, numa_node=numa_node)
+            except OSError as e:
+                raise RuntimeError(
+                    f"Cannot allocate {nbytes / 2**30:.2f} GiB of "
+                    f"{hugepage_size >> 20} MiB large pages: {e}"
+                ) from e
+            return torch.frombuffer(large_buf, dtype=torch.int8)
         try:
             if numa_node is not None:
                 mapping = WindowsSharedMapping(
