@@ -218,6 +218,9 @@ def test_find_loaded_libraries_windows_cudart_lookup(tmp_path, monkeypatch):
     )
 
     monkeypatch.setattr(system_utils.platform, "system", lambda: "Windows")
+    # Register VLLM_CUDART_SO_PATH with monkeypatch before deleting so teardown
+    # restores its original state even when initially unset.
+    monkeypatch.setenv("VLLM_CUDART_SO_PATH", "")
     for var in ("VLLM_CUDART_SO_PATH", "CUDA_HOME", "CUDA_ROOT", "CUDA_PATH"):
         monkeypatch.delenv(var, raising=False)
 
@@ -235,7 +238,7 @@ def test_find_loaded_libraries_windows_cudart_lookup(tmp_path, monkeypatch):
     assert os.environ["VLLM_CUDART_SO_PATH"] == found[0]
 
     # 2) Neither CUDA_* nor nvcc has DLL -> fall back to torch/lib
-    monkeypatch.delenv("VLLM_CUDART_SO_PATH", raising=False)
+    os.environ.pop("VLLM_CUDART_SO_PATH")
     arch_dll.unlink()
     fake_torch_dir = tmp_path / "fake_torch"
     torch_dll = fake_torch_dir / "lib" / dll_name
@@ -247,7 +250,7 @@ def test_find_loaded_libraries_windows_cudart_lookup(tmp_path, monkeypatch):
     assert found == [os.path.abspath(str(torch_dll))]
 
     # 3) Missing everywhere -> raises ValueError and does not poison env var
-    monkeypatch.delenv("VLLM_CUDART_SO_PATH", raising=False)
+    os.environ.pop("VLLM_CUDART_SO_PATH")
     torch_dll.unlink()
     with pytest.raises(ValueError, match="VLLM_CUDART_SO_PATH is not set"):
         system_utils.find_loaded_libraries("libcudart")

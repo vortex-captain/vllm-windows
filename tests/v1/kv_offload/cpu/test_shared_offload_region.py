@@ -85,6 +85,12 @@ def _native_api():
     return _api()
 
 
+def _mock_windows_section_creation(monkeypatch, create):
+    api = _native_api()
+    monkeypatch.setattr(api, "CreateFileMappingW", create)
+    monkeypatch.setattr(api, "CreateFileMappingNumaW", create)
+
+
 def _backing_exists(name):
     if sys.platform != "win32":
         return os.path.exists(name)
@@ -1742,17 +1748,22 @@ def test_creator_memory_check_runs_only_for_creator(iid):
         _cleanup_file(creator.mmap_path)
 
 
-def test_insufficient_space_raises_clear_error(monkeypatch):
+@pytest.mark.parametrize("numa_node", [None, 0] if sys.platform == "win32" else [None])
+def test_insufficient_space_raises_clear_error(monkeypatch, numa_node):
     """A failed creator capacity check must clean up and give a clear error."""
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
 
     engine_id = str(uuid.uuid4())
     if sys.platform == "win32":
+        from vllm.v1.kv_offload.cpu import windows_mmap
+
+        monkeypatch.setattr(windows_mmap, "preferred_numa_node", lambda: numa_node)
+
         def exhausted(*args):
             ctypes.set_last_error(1455)  # ERROR_COMMITMENT_LIMIT
             return 0
 
-        monkeypatch.setattr(_native_api(), "CreateFileMappingW", exhausted)
+        _mock_windows_section_creation(monkeypatch, exhausted)
         with pytest.raises(OSError) as error:
             _make_region(engine_id)
         assert error.value.winerror == 1455
@@ -1990,6 +2001,37 @@ def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
         assert restarted._creator is True, "restart must be able to create anew"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows mapping views")
+def test_hisparse_registrations_fit_one_windows_view(monkeypatch):
+    from vllm.config import DeviceConfig, VllmConfig
+    from vllm.v1.hisparse import runtime
+
+    stride = 2 << 20
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", stride)
+    group = SimpleNamespace(rank_in_group=0, barrier=lambda: None)
+    monkeypatch.setattr(runtime, "get_tp_group", lambda: group)
+    monkeypatch.setattr(runtime, "get_tensor_model_parallel_rank", lambda: 0)
+    registrations = []
+
+    def register(tensor):
+        registrations.append((tensor.data_ptr(), tensor.nbytes))
+
+    monkeypatch.setattr(runtime, "pin_tensor", register)
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    pinned, region = runtime.allocate_hisparse_host_pools(
+        config, [4 * stride], 4, stride
+    )
+    try:
+        view = _windows_memory_info(region.base_tensor.data_ptr())
+        assert view.size == 4 * stride
+        assert registrations
+        for address, size in registrations:
+            assert view.base <= address < address + size <= view.base + view.size
+    finally:
+        pinned.clear()
+        region.cleanup()
+
+
 @pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
 @pytest.mark.parametrize("local_world_size", [4, 2])
 def test_mp_hisparse_host_pool_is_shared_per_node(iid, local_world_size):
@@ -2054,7 +2096,7 @@ def test_setup_failure_before_barrier_releases_peers(
     memory_check = failure if failure_phase == "memory" else None
     if failure_phase == "shm":
         if sys.platform == "win32":
-            monkeypatch.setattr(_native_api(), "CreateFileMappingW", failure)
+            _mock_windows_section_creation(monkeypatch, failure)
         else:
             monkeypatch.setattr(region_module, "check_shm_free_space", failure)
     elif failure_phase in ("probe", "population", "population_view"):
@@ -2166,7 +2208,7 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
     failure = MagicMock(side_effect=RuntimeError("setup failed"))
     if failure_phase == "shm":
         if sys.platform == "win32":
-            monkeypatch.setattr(_native_api(), "CreateFileMappingW", failure)
+            _mock_windows_section_creation(monkeypatch, failure)
         else:
             monkeypatch.setattr(region, "check_shm_free_space", failure)
     else:
