@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
+
 import pytest
 
 
@@ -23,6 +25,16 @@ def hugepage_with_free():
     """Return a HugeTLB page size with at least `n` free pages, else skip."""
 
     def pick(n: int) -> int:
+        if sys.platform == "win32":
+            from vllm.v1.kv_offload.cpu.windows_mmap import (
+                enable_lock_memory_privilege,
+                large_page_minimum,
+            )
+
+            page = large_page_minimum()
+            if page and enable_lock_memory_privilege():
+                return page
+            pytest.skip("Windows large pages require SeLockMemoryPrivilege")
         pages = [p for p in (2 << 20, 1 << 30) if _free_hugepages(p) >= n]
         if not pages:
             pytest.skip(f"needs {n} free hugepages of some size")

@@ -3,6 +3,7 @@
 import contextlib
 import logging
 import random
+import sys
 import time
 import uuid
 from unittest.mock import MagicMock
@@ -67,6 +68,39 @@ def test_unpinned_cpu_to_gpu_uses_dma(monkeypatch: pytest.MonkeyPatch) -> None:
     assert gpu_worker._select_swap_blocks_fn(
         refs, gpu_to_cpu=False, host_memory_is_pinned=False
     ) is (ops.swap_blocks_batch)
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or not gpu_worker.HAS_TRITON,
+    reason="Windows CUDA pointer selection",
+)
+@pytest.mark.parametrize(
+    "registered,capability,use_dma",
+    [(True, 0, True), (True, None, True), (True, 1, False), (False, 0, False)],
+)
+def test_registered_host_pointer_access(monkeypatch, registered, capability, use_dma):
+    from vllm.v1.kv_offload.cpu import windows_mmap
+
+    monkeypatch.setattr(gpu_worker.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(gpu_worker.current_platform, "is_xpu", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    query = MagicMock(return_value=capability)
+    monkeypatch.setattr(windows_mmap, "cuda_device_attribute", query)
+    handler = gpu_worker.SingleDirectionOffloadingHandler(
+        cpu_tensors=[torch.empty((1, 512), dtype=torch.int8)],
+        blocks_per_chunk=1,
+        layer_refs_per_group=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=512)]],
+        gpu_to_cpu=False,
+        registered_host_memory=registered,
+    )
+    assert (handler._swap_blocks_batch is ops.swap_blocks_batch) == use_dma
+    if registered:
+        query.assert_called_once_with(
+            1, "CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM"
+        )
+    else:
+        query.assert_not_called()
 
 
 def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:

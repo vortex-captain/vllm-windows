@@ -911,9 +911,19 @@ class NvmlCudaPlatform(CudaPlatformBase):
         return pynvml.nvmlDeviceGetName(handle)
 
     @classmethod
-    @with_nvml_context
     def get_device_numa_node(cls, device_id: int = 0) -> int | None:
         """Get the NUMA node ID for a GPU device."""
+        if sys.platform == "win32":
+            from vllm.v1.kv_offload.cpu.windows_mmap import cuda_host_numa_node
+
+            node = cuda_host_numa_node(device_id)
+            if node is not None:
+                return node
+        return cls._get_nvml_numa_node(device_id)
+
+    @classmethod
+    @with_nvml_context
+    def _get_nvml_numa_node(cls, device_id: int) -> int | None:
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
         handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
 
@@ -1102,6 +1112,10 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        if sys.platform == "win32":
+            from vllm.v1.kv_offload.cpu.windows_mmap import cuda_host_numa_node
+
+            return cuda_host_numa_node(device_id)
         return None
 
     @classmethod

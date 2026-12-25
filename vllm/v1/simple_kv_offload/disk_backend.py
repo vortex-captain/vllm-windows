@@ -10,6 +10,8 @@ staging buffers to avoid contention.
 from __future__ import annotations
 
 import contextlib
+import io
+import mmap
 import os
 import queue
 import threading
@@ -18,7 +20,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.utils.host_memory import pin_tensor
+from vllm.utils.host_memory import pin_tensor, unpin_tensor
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
     CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
@@ -31,6 +33,25 @@ logger = init_logger(__name__)
 
 O_DIRECT = getattr(os, "O_DIRECT", 0)
 _ALIGNMENT = 4096
+
+
+def _open_windows_file(path: str, use_page_cache: bool) -> int:
+    import _winapi
+    import msvcrt
+
+    # CREATE_NEW refuses existing files (including links). Delete on close
+    # because an open Windows file cannot generally be unlinked at shutdown.
+    flags = 0x04000000  # FILE_FLAG_DELETE_ON_CLOSE
+    if not use_page_cache:
+        flags |= 0x20000000  # FILE_FLAG_NO_BUFFERING
+    handle = _winapi.CreateFile(
+        path, _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 0, 0, 1, flags, 0
+    )
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    except OSError:
+        _winapi.CloseHandle(handle)
+        raise
 
 
 def _alloc_aligned(num_slots: int, bpb: int) -> torch.Tensor:
@@ -69,6 +90,8 @@ class DiskBackend:
         self._load_thread: threading.Thread | None = None
         self._shutdown: bool = False
         self._fd: int = -1
+        self._io_lock = threading.Lock()
+        self._io_block: mmap.mmap | None = None
         self._disk_path: str = ""
         self._total_block_bytes: int = 0
         self._store_buffer_caches: dict[str, torch.Tensor] = {}
@@ -155,10 +178,16 @@ class DiskBackend:
             os.unlink(disk_path)
         # O_DIRECT by default: page cache would consume the very host DRAM this
         # backend exists to conserve, and doubles the copy on the store path.
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        if not use_page_cache:
-            flags |= O_DIRECT
-        self._fd = os.open(disk_path, flags, 0o600)
+        if os.name == "nt":
+            # Windows has no preadv/pwritev. Individual layer fragments need
+            # not be sector-aligned, so transfer one aligned block at a time.
+            self._io_block = mmap.mmap(-1, total_block_bytes)
+            self._fd = _open_windows_file(disk_path, use_page_cache)
+        else:
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            if not use_page_cache:
+                flags |= O_DIRECT
+            self._fd = os.open(disk_path, flags, 0o600)
         self._disk_path = disk_path
         os.ftruncate(self._fd, num_disk_slots * total_block_bytes)
 
@@ -215,8 +244,9 @@ class DiskBackend:
         # Unlinking only removes the directory entry: any thread still holding
         # the fd keeps writing to the (now anonymous) inode, which the kernel
         # frees once the last fd goes away.
-        with contextlib.suppress(OSError):
-            os.unlink(self._disk_path)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.unlink(self._disk_path)
         # Closing under a still-running IO thread would let the fd number be
         # reused by an unrelated open(), turning its next pwritev into a write
         # into that file. Leaking one fd for the remaining process lifetime is
@@ -232,6 +262,12 @@ class DiskBackend:
             return
         os.close(self._fd)
         self._fd = -1
+        if self._io_block is not None:
+            self._io_block.close()
+            self._io_block = None
+            for pool in (self._store_buffer_caches, self._load_buffer_caches):
+                for tensor in pool.values():
+                    unpin_tensor(tensor)
 
     def _store_loop(
         self,
@@ -252,7 +288,16 @@ class DiskBackend:
             events_list.append((event_idx, event))
 
     def _writev_slot(self, buf_slot: int, file_offset: int) -> None:
-        written = os.pwritev(self._fd, self._store_slot_views[buf_slot], file_offset)
+        views = self._store_slot_views[buf_slot]
+        if self._io_block is not None:
+            with self._io_lock:
+                self._io_block.seek(0)
+                for view in views:
+                    self._io_block.write(view)
+                os.lseek(self._fd, file_offset, os.SEEK_SET)
+                written = os.write(self._fd, self._io_block)
+        else:
+            written = os.pwritev(self._fd, views, file_offset)
         if written < self._total_block_bytes:
             raise OSError(
                 f"Short write: expected {self._total_block_bytes} bytes, "
@@ -260,7 +305,19 @@ class DiskBackend:
             )
 
     def _readv_slot(self, buf_slot: int, file_offset: int) -> None:
-        bytes_read = os.preadv(self._fd, self._load_slot_views[buf_slot], file_offset)
+        views = self._load_slot_views[buf_slot]
+        if self._io_block is not None:
+            with self._io_lock, io.FileIO(self._fd, "r+", closefd=False) as file:
+                file.seek(file_offset)
+                bytes_read = file.readinto(self._io_block)
+                if bytes_read == self._total_block_bytes:
+                    offset = 0
+                    with memoryview(self._io_block).cast("b") as block:
+                        for view in views:
+                            view[:] = block[offset : offset + view.nbytes]
+                            offset += view.nbytes
+        else:
+            bytes_read = os.preadv(self._fd, views, file_offset)
         if bytes_read < self._total_block_bytes:
             raise OSError(
                 f"Short read: expected {self._total_block_bytes} bytes, "

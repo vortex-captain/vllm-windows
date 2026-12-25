@@ -98,6 +98,35 @@ def _numa_highest_node() -> int:
     return int(highest.value)
 
 
+@functools.cache
+def cuda_device_attribute(device_index: int, name: str) -> int | None:
+    """Read an optional CUDA driver attribute for a visible device ordinal."""
+    try:
+        from cuda.bindings import driver
+    except (ImportError, OSError):
+        logger.debug("CUDA driver bindings unavailable", exc_info=True)
+        return None
+    attr = getattr(driver.CUdevice_attribute, name, None)
+    if attr is None:
+        logger.debug("CUDA bindings lack %s", name)
+        return None
+    (status,) = driver.cuInit(0)
+    if status == driver.CUresult.CUDA_SUCCESS:
+        status, device = driver.cuDeviceGet(device_index)
+        if status == driver.CUresult.CUDA_SUCCESS:
+            status, value = driver.cuDeviceGetAttribute(attr, device)
+            if status == driver.CUresult.CUDA_SUCCESS:
+                return value
+    logger.debug("Cannot query %s on GPU %d: %s", name, device_index, status)
+    return None
+
+
+def cuda_host_numa_node(device_index: int) -> int | None:
+    # GPU memory nodes can be CPU-less; ask for the nearest host node.
+    node = cuda_device_attribute(device_index, "CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID")
+    return node if node is not None and numa_node_has_cpus(node) else None
+
+
 def preferred_numa_node(device_index: int | None = None) -> int | None:
     """Return a preferred Windows NUMA node on multi-NUMA hosts, else None."""
     highest = _numa_highest_node()

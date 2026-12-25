@@ -10,6 +10,7 @@ read partially written / stale blocks and silently corrupt the CPU cache.
 from __future__ import annotations
 
 import mmap
+import sys
 import time
 from unittest.mock import MagicMock
 
@@ -210,7 +211,7 @@ def test_deferred_store_waits_for_draft_forward(active_cpu_offload_connector):
 
 
 def _launch_and_wait(
-    backend: DmaCopyBackend,
+    backend: DmaCopyBackend | DiskBackend,
     block_ids: list[int],
     *,
     is_store: bool,
@@ -582,7 +583,7 @@ def test_register_separate_kv_head_groups(monkeypatch):
     ids=["sliding_window", "mamba"],
 )
 def test_cpu_blocks_follow_the_planned_pipeline_stages(
-    monkeypatch, layout, other_layer
+    monkeypatch, tmp_path, layout, other_layer
 ):
     """Each stage's worker registers blocks of the bytes the planner reports
     for its stage, overlaid cache groups included, and every worker sizes the
@@ -597,7 +598,12 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
         {name: layers[name] for name in names[:2]},
         {name: layers[name] for name in names[2:]},
     ]
-    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=512))
+    from transformers import Qwen3Config
+
+    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=str(tmp_path), max_model_len=512)
+    )
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.parallel_config.pipeline_parallel_size = 2
     kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**22] * 2)
@@ -848,6 +854,38 @@ def test_disk_backend_alignment_only_required_for_direct_io(
         assert disk_path.stat().st_size == num_blocks * block_bytes
     finally:
         backend.shutdown()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows disk I/O")
+@pytest.mark.parametrize("use_page_cache", [True, False])
+def test_windows_disk_round_trip(tmp_path, use_page_cache):
+    """Unaligned layers form aligned blocks, including binary CR/LF bytes."""
+    path = tmp_path / "offload.bin"
+    raw = torch.arange(4 * BLOCK_BYTES, device="cuda").to(torch.int8).view(4, -1)
+    raw[:, 0] = torch.arange(4, device="cuda", dtype=torch.int8)
+    caches = {"k": raw[:, :1536].contiguous(), "v": raw[:, 1536:].contiguous()}
+    backend = DiskBackend()
+    backend.init(
+        caches,
+        raw.device,
+        torch.cuda.Stream(),
+        torch.cuda.Stream(),
+        str(path),
+        4,
+        BLOCK_BYTES,
+        use_page_cache=use_page_cache,
+    )
+    try:
+        torch.cuda.synchronize()
+        _launch_and_wait(backend, [3, 1, 0, 2], is_store=True)
+        for cache in caches.values():
+            cache.zero_()
+        torch.cuda.synchronize()
+        _launch_and_wait(backend, [2, 0, 3, 1], is_store=False)
+        assert torch.equal(torch.cat(list(caches.values()), dim=1), raw)
+    finally:
+        backend.shutdown()
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("hugepages", [False, True])

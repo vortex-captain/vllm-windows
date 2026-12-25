@@ -2269,6 +2269,27 @@ def test_windows_mapping_runs_view_map_outside_creation_lock(iid, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows NUMA placement")
+def test_windows_gpu_host_node_selection(monkeypatch):
+    from vllm.platforms.cuda import NvmlCudaPlatform
+    from vllm.v1.kv_offload.cpu import windows_mmap
+
+    query = MagicMock(return_value=2)
+    fallback = MagicMock(return_value=0)
+    monkeypatch.setattr(windows_mmap, "cuda_device_attribute", query)
+    monkeypatch.setattr(windows_mmap, "numa_node_has_cpus", lambda n: n in (0, 2))
+    monkeypatch.setattr(NvmlCudaPlatform, "_get_nvml_numa_node", fallback)
+    monkeypatch.setattr(windows_mmap, "_numa_highest_node", lambda: 0)
+    assert windows_mmap.preferred_numa_node(1) is None
+    query.assert_not_called()
+    assert NvmlCudaPlatform.get_device_numa_node(1) == 2
+    query.assert_called_once_with(1, "CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID")
+    fallback.assert_not_called()
+    query.return_value = 8
+    assert NvmlCudaPlatform.get_device_numa_node(1) == 0
+    fallback.assert_called_once_with(1)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NUMA placement")
 def test_windows_numa_node_placement_and_validation(iid, monkeypatch):
     """Windows NUMA placement maps sections on a valid node and rejects
     invalid or negative node IDs."""
