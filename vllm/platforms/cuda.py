@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import sys
 from collections.abc import Callable
 from datetime import timedelta
 from functools import cache, lru_cache, wraps
@@ -910,9 +911,19 @@ class NvmlCudaPlatform(CudaPlatformBase):
         return pynvml.nvmlDeviceGetName(handle)
 
     @classmethod
-    @with_nvml_context
     def get_device_numa_node(cls, device_id: int = 0) -> int | None:
         """Get the NUMA node ID for a GPU device."""
+        if sys.platform == "win32":
+            from vllm.v1.kv_offload.cpu.windows_mmap import cuda_host_numa_node
+
+            node = cuda_host_numa_node(device_id)
+            if node is not None:
+                return node
+        return cls._get_nvml_numa_node(device_id)
+
+    @classmethod
+    @with_nvml_context
+    def _get_nvml_numa_node(cls, device_id: int) -> int | None:
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
         handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
 
@@ -951,6 +962,10 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
     def _numa_node_has_cpus(cls, node_id: int) -> bool:
         """Check whether a NUMA node has any CPUs assigned to it."""
+        if sys.platform == "win32":
+            from vllm.v1.kv_offload.cpu.windows_mmap import numa_node_has_cpus
+
+            return numa_node_has_cpus(node_id)
         from pathlib import Path
 
         cpulist_file = Path(f"/sys/devices/system/node/node{node_id}/cpulist")
@@ -1097,6 +1112,10 @@ class NonNvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     def get_device_numa_node(cls, device_id: int = 0) -> int | None:
+        if sys.platform == "win32":
+            from vllm.v1.kv_offload.cpu.windows_mmap import cuda_host_numa_node
+
+            return cuda_host_numa_node(device_id)
         return None
 
     @classmethod
