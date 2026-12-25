@@ -231,7 +231,7 @@ def _launch_and_wait(
     )
     deadline = time.time() + 10.0
     while not events and time.time() < deadline:
-        if isinstance(backend, DiskBackend):
+        if sys.platform == "win32" and isinstance(backend, DiskBackend):
             backend.check_error()
         time.sleep(0.0005)
     assert events, "background copy was never enqueued"
@@ -602,12 +602,14 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
         {name: layers[name] for name in names[:2]},
         {name: layers[name] for name in names[2:]},
     ]
-    from transformers import Qwen3Config
+    if sys.platform == "win32":
+        from transformers import Qwen3Config
 
-    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
-    vllm_config = VllmConfig(
-        model_config=ModelConfig(model=str(tmp_path), max_model_len=512)
-    )
+        Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
+        model_config = ModelConfig(model=str(tmp_path), max_model_len=512)
+    else:
+        model_config = ModelConfig(max_model_len=512)
+    vllm_config = VllmConfig(model_config=model_config)
     vllm_config.cache_config.kv_cache_layout = layout.name
     vllm_config.parallel_config.pipeline_parallel_size = 2
     kv_cache_configs = get_kv_cache_configs(vllm_config, layer_configs, [2**22] * 2)
@@ -910,6 +912,7 @@ def test_windows_disk_cleanup(tmp_path, monkeypatch, failure):
     assert len(released) == len(pinned)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows disk I/O")
 @pytest.mark.parametrize("store", [True, False])
 def test_disk_failure_reaches_worker_poll_and_submission(tmp_path, monkeypatch, store):
     """A failed disk job cannot leave the scheduler waiting for a missing event."""
@@ -941,10 +944,7 @@ def test_disk_failure_reaches_worker_poll_and_submission(tmp_path, monkeypatch, 
     def fail(*args):
         raise OSError("disk failed")
 
-    if sys.platform == "win32":
-        monkeypatch.setattr(disk_backend, "_windows_io", fail)
-    else:
-        monkeypatch.setattr(disk_backend.os, "pwritev" if store else "preadv", fail)
+    monkeypatch.setattr(disk_backend, "_windows_io", fail)
     metadata = (
         SimpleCPUOffloadMetadata(
             store_event=0, store_gpu_blocks=[0], store_cpu_blocks=[0]
