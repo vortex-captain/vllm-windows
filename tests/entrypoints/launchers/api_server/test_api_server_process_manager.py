@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import errno
 import json
 import multiprocessing
 import os
@@ -150,13 +151,14 @@ def _assert_endpoint_reserved(address: str) -> None:
     else:
         competitor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         bind_address = ("127.0.0.1", int(address.rsplit(":", 1)[1]))
-    with competitor, pytest.raises(OSError, match="Address already in use"):
+    with competitor, pytest.raises(OSError) as exc_info:
         competitor.bind(bind_address)
+    assert exc_info.value.errno == errno.EADDRINUSE
 
 
 @pytest.mark.parametrize("scheme", ["tcp", "ipc"])
 def test_api_server_child_adopts_inherited_zmq_listeners(tmp_path, scheme):
-    if scheme == "tcp":
+    if scheme == "tcp" or sys.platform == "win32":
         input_path = output_path = "tcp://127.0.0.1:0"
     else:
         input_path = f"ipc://{tmp_path}/input.sock"
