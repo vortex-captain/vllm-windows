@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import concurrent.futures
+from __future__ import annotations
+
 import contextlib
 import ctypes
 import errno
 import functools
-import hashlib
 import mmap
 import os
 import shutil
@@ -13,6 +13,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from ctypes import c_int, c_long, c_size_t, c_void_p
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -25,6 +26,14 @@ from vllm.logger import init_logger
 from vllm.utils.host_memory import exclude_from_core_dump
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.kv_offload.cpu.host_register import host_unregister
+
+if TYPE_CHECKING:
+    if sys.platform == "win32":
+        from vllm.v1.kv_offload.cpu.windows_mmap import WindowsSharedMapping
+
+        _Mapping = mmap.mmap | WindowsSharedMapping
+    else:
+        _Mapping = mmap.mmap
 
 logger = init_logger(__name__)
 
@@ -64,7 +73,8 @@ def _libc_mmap() -> Callable[..., int | None]:
     return mmap_fn
 
 
-def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+def _madvise_populate_write(mmap_obj: _Mapping, offset: int, length: int) -> None:
+    assert hasattr(mmap_obj, "madvise")
     try:
         mmap_obj.madvise(_MADV_POPULATE_WRITE, offset, length)
     except OSError as e:
@@ -117,10 +127,10 @@ def _coalesce_ranges(
         yield cur_offset, cur_length
 
 
-def _populate_write_ranges(
-    mmap_obj: mmap.mmap, ranges: list[tuple[int, int]]
-) -> None:
+def _populate_write_ranges(mmap_obj: _Mapping, ranges: list[tuple[int, int]]) -> None:
     """Touch one byte per page across disjoint ranges, in parallel on Windows."""
+    from concurrent.futures import ThreadPoolExecutor
+
     if not ranges:
         return
     arr = np.frombuffer(getattr(mmap_obj, "buffer", mmap_obj), dtype=np.uint8)
@@ -165,27 +175,30 @@ def _populate_write_ranges(
         for s_off, s_len in batch:
             arr[s_off : s_off + s_len : page] |= 0
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(slices)) as ex:
+    with ThreadPoolExecutor(max_workers=len(slices)) as ex:
         futures = [ex.submit(_touch, batch) for batch in slices]
         for fut in futures:
             fut.result()
 
 
-def _fallback_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+def _fallback_populate_write(mmap_obj: _Mapping, offset: int, length: int) -> None:
     # Touch one byte per page via a read-modify-write so existing bytes are
     # preserved — a peer worker may have already written KV data into this
     # shared mmap by the time we run on a kernel without MADV_POPULATE_WRITE.
-    if length <= 0:
+    if sys.platform == "win32":
+        if length > 0:
+            _populate_write_ranges(mmap_obj, [(offset, length)])
         return
-    _populate_write_ranges(mmap_obj, [(offset, length)])
+    arr = np.frombuffer(mmap_obj, dtype=np.uint8)
+    arr[offset : offset + length : mmap.PAGESIZE] |= 0
 
 
 _DEFAULT_FALLBACK_POPULATE_WRITE = _fallback_populate_write
 
 
 def _get_populate_write_fn(
-    mmap_obj: mmap.mmap,
-) -> Callable[[mmap.mmap, int, int], None]:
+    mmap_obj: _Mapping,
+) -> Callable[[_Mapping, int, int], None]:
     """Select the pre-faulting method once for this mmap."""
     if sys.platform == "win32":
         return _fallback_populate_write
@@ -241,6 +254,10 @@ class SharedOffloadRegion:
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
+    mmap_obj: _Mapping | None
+    _base: torch.Tensor | None
+    _canonical_offset: int
+    fd: int | None
 
     def __init__(
         self,
@@ -307,7 +324,7 @@ class SharedOffloadRegion:
         barriers_remaining = 2 if populate_shard is not None else 1
         try:
             try:
-                self.fd: int | None = os.open(
+                self.fd = os.open(
                     self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
                 )
             except FileExistsError:
@@ -343,7 +360,7 @@ class SharedOffloadRegion:
                 )
 
             single = len(self._segments) == 1
-            self.mmap_obj: mmap.mmap | None = None
+            self.mmap_obj = None
             if single:
                 self.mmap_obj = mmap.mmap(
                     self.fd,
@@ -441,6 +458,8 @@ class SharedOffloadRegion:
 
     @staticmethod
     def _windows_mapping_name(engine_id: str, mmap_path: str | None) -> str:
+        import hashlib
+
         if mmap_path is None:
             return rf"Local\vllm_offload_{engine_id}"
         canonical = os.path.normcase(os.path.abspath(mmap_path))
@@ -458,6 +477,8 @@ class SharedOffloadRegion:
         mmap_path: str | None = None,
         numa_node: int | None = None,
     ) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("Windows section mappings require Windows")
         self.mmap_path = self._windows_mapping_name(engine_id, mmap_path)
         self._segments = [
             (f"{self.mmap_path}.{i}" if i else self.mmap_path, offset, length)
@@ -514,10 +535,7 @@ class SharedOffloadRegion:
             elif self.rank is not None:
                 populate_fn = _get_populate_write_fn(self.mmap_obj)
                 ranges = list(_coalesce_ranges(self.iter_worker_slot_ranges()))
-                if (
-                    populate_fn is _DEFAULT_FALLBACK_POPULATE_WRITE
-                    and len(ranges) > 1
-                ):
+                if populate_fn is _DEFAULT_FALLBACK_POPULATE_WRITE and len(ranges) > 1:
                     _populate_write_ranges(self.mmap_obj, ranges)
                 else:
                     for offset, length in ranges:
@@ -540,7 +558,9 @@ class SharedOffloadRegion:
 
     def _map_segments(self) -> None:
         """Replace the anonymous mapping with the segment files, back to back."""
-        assert self.mmap_obj is not None and self.fd is not None
+        if sys.platform == "win32":
+            raise RuntimeError("Windows uses section views instead of MAP_FIXED")
+        assert isinstance(self.mmap_obj, mmap.mmap) and self.fd is not None
         base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
         for path, offset, length in self._segments:
             fd = self.fd if offset == 0 else os.open(path, os.O_RDWR)
@@ -588,7 +608,7 @@ class SharedOffloadRegion:
             assert self.mmap_obj is not None
             _fallback_populate_write(self.mmap_obj, offset, length)
             return
-        addr = self._base.data_ptr() + offset
+        addr = self.base_tensor.data_ptr() + offset
         if _libc_madvise()(addr, length, _MADV_POPULATE_WRITE) == 0:
             return
         err = ctypes.get_errno()
@@ -711,9 +731,10 @@ class SharedOffloadRegion:
         Shape: (num_chunks, row_stride_bytes). Secondary tiers address
         chunk *b* as `view[b]`.
         """
-        kv_tensor = self._base.view(self.num_chunks, self._row_stride)
+        base = self.base_tensor
+        kv_tensor = base.view(self.num_chunks, self._row_stride)
         np_arr = kv_tensor.numpy()
-        assert np_arr.ctypes.data == self._base.data_ptr(), (
+        assert np_arr.ctypes.data == base.data_ptr(), (
             "view()/numpy() created a copy instead of sharing the mmap buffer; "
             "secondary tiers require zero-copy access to primary KV data"
         )

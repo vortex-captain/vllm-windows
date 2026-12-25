@@ -80,6 +80,8 @@ def _backing_name(engine_id):
 
 
 def _native_api():
+    if sys.platform != "win32":
+        raise RuntimeError("Windows mapping API required")
     from vllm.v1.kv_offload.cpu.windows_mmap import _api
 
     return _api()
@@ -109,13 +111,18 @@ def _raw_buffer(mapping):
 
 
 def _windows_memory_info(address):
+    if sys.platform != "win32":
+        raise RuntimeError("Windows memory query required")
     from ctypes import wintypes
 
     class MemoryInfo(ctypes.Structure):
         _fields_ = [
-            ("base", ctypes.c_void_p), ("allocation_base", ctypes.c_void_p),
-            ("allocation_protect", wintypes.DWORD), ("size", ctypes.c_size_t),
-            ("state", wintypes.DWORD), ("protect", wintypes.DWORD),
+            ("base", ctypes.c_void_p),
+            ("allocation_base", ctypes.c_void_p),
+            ("allocation_protect", wintypes.DWORD),
+            ("size", ctypes.c_size_t),
+            ("state", wintypes.DWORD),
+            ("protect", wintypes.DWORD),
             ("type", wintypes.DWORD),
         ]
 
@@ -343,7 +350,8 @@ def _mp_barrier_construct_and_hold(
                 "rank": rank,
                 "error": None,
                 "inode": os.fstat(region.fd).st_ino
-                if sys.platform != "win32" else None,
+                if sys.platform != "win32"
+                else None,
                 "path_exists": _backing_exists(region.mmap_path),
                 "populate_calls": populate_calls,
                 "contents_match": shared_contents_match,
@@ -765,7 +773,8 @@ def test_madvise_success_selects_madvise_population(iid, monkeypatch):
         if sys.platform == "win32":
             assert madvise_calls == []
             assert fallback_calls == [
-                (PAGE_SIZE, PAGE_SIZE), (3 * PAGE_SIZE, PAGE_SIZE),
+                (PAGE_SIZE, PAGE_SIZE),
+                (3 * PAGE_SIZE, PAGE_SIZE),
                 (5 * PAGE_SIZE, PAGE_SIZE),
             ]
             return
@@ -800,8 +809,11 @@ def test_populate_shard_prefaults_only_its_share(iid, monkeypatch, shard, expect
         madvise_calls.append((off, ln))
 
     monkeypatch.setattr(
-        sor, "_fallback_populate_write" if sys.platform == "win32"
-        else "_madvise_populate_write", populate,
+        sor,
+        "_fallback_populate_write"
+        if sys.platform == "win32"
+        else "_madvise_populate_write",
+        populate,
     )
     probe = [] if sys.platform == "win32" else [(0, PAGE_SIZE)]
 
@@ -890,17 +902,12 @@ def test_fallback_populate_write_preserves_bytes_and_faults_pages():
     from vllm.v1.kv_offload.cpu import shared_offload_region as sor
 
     size = 3 * mmap.PAGESIZE
-    if not hasattr(mmap, "MADV_DONTNEED"):
-        pytest.skip("MADV_DONTNEED is unavailable")
-
-    mmap_obj = mmap.mmap(
-        -1,
-        size,
-        flags=mmap.MAP_SHARED,
-        prot=mmap.PROT_READ | mmap.PROT_WRITE,
-    )
+    mmap_obj = mmap.mmap(-1, size, access=mmap.ACCESS_WRITE)
     try:
-        mmap_obj.madvise(mmap.MADV_DONTNEED, 0, size)
+        if sys.platform != "win32":
+            if not hasattr(mmap, "MADV_DONTNEED"):
+                pytest.skip("MADV_DONTNEED is unavailable")
+            mmap_obj.madvise(mmap.MADV_DONTNEED, 0, size)
         if any(_page_residency(mmap_obj, size)):
             pytest.skip("kernel did not discard anonymous mmap pages")
 
@@ -923,7 +930,8 @@ def test_madvise_unexpected_oserror_propagates(iid, monkeypatch):
 
     monkeypatch.setattr(
         sor,
-        "_fallback_populate_write" if sys.platform == "win32"
+        "_fallback_populate_write"
+        if sys.platform == "win32"
         else "_madvise_populate_write",
         lambda mm, off, ln: (_ for _ in ()).throw(
             OSError(errno.EIO, "simulated I/O failure")
@@ -1027,9 +1035,7 @@ def test_segmented_region_maps_files_back_to_back(iid, monkeypatch):
     assert not any(_backing_exists(path) for path, _, _ in segments)
 
 
-@pytest.mark.skipif(
-    not hasattr(mmap, "MADV_DONTDUMP"), reason="requires MADV_DONTDUMP"
-)
+@pytest.mark.skipif(not hasattr(mmap, "MADV_DONTDUMP"), reason="requires MADV_DONTDUMP")
 @pytest.mark.parametrize("num_segments", [1, 3])
 def test_region_is_left_out_of_core_dumps(iid, monkeypatch, num_segments):
     """Every mapping of the region, segment files included, is skipped by
@@ -1350,7 +1356,7 @@ def test_pin_mmap_region_registers_row_aligned_chunks(
     register, unregister = host_register
     with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
         gpu_worker.pin_mmap_region(region, worker_slot_only=worker_slot_only)
-        base = region._base.data_ptr()
+        base = region.base_tensor.data_ptr()
         assert register.call_args_list == [
             call(base, 6 * PAGE_SIZE),
             call(base + 6 * PAGE_SIZE, 6 * PAGE_SIZE),
@@ -1384,7 +1390,7 @@ def test_pin_mmap_region_respects_windows_segment_boundaries(
     try:
         # 3 segments of lengths [4, 4, 2] pages; cap=6 pages would cross seg 0->1.
         gpu_worker.pin_mmap_region(region, max_chunk_bytes=6 * PAGE_SIZE)
-        base = region._base.data_ptr()
+        base = region.base_tensor.data_ptr()
         assert register.call_args_list == [
             call(base, 4 * PAGE_SIZE),
             call(base + 4 * PAGE_SIZE, 4 * PAGE_SIZE),
@@ -1417,7 +1423,7 @@ def test_pin_mmap_region_respects_windows_segment_boundaries(
     )
     try:
         gpu_worker.pin_mmap_region(region2, worker_slot_only=True)
-        base2 = region2._base.data_ptr()
+        base2 = region2.base_tensor.data_ptr()
         # Segments are [2*2MiB, 2*2MiB, 1*2MiB]; slot [0, 3*2MiB) splits at 2*2MiB.
         assert register.call_args_list == [
             call(base2, 2 * huge_page),
@@ -1459,7 +1465,7 @@ def test_pin_mmap_region_worker_slot_only_registers_own_slots(
     )
     try:
         gpu_worker.pin_mmap_region(region, worker_slot_only=True)
-        base = region._base.data_ptr() + PAGE_SIZE
+        base = region.base_tensor.data_ptr() + PAGE_SIZE
         assert register.call_args_list == [
             call(base + row * 4 * PAGE_SIZE, 2 * PAGE_SIZE) for row in range(3)
         ]
@@ -1810,7 +1816,8 @@ def test_ftruncate_failure_cleans_up_creator(monkeypatch):
     engine_id = str(uuid.uuid4())
     if sys.platform == "win32":
         monkeypatch.setattr(
-            _native_api(), "VirtualAlloc2",
+            _native_api(),
+            "VirtualAlloc2",
             MagicMock(side_effect=OSError("reservation failed")),
         )
         with pytest.raises(OSError, match="reservation failed"):
@@ -1857,8 +1864,12 @@ def test_cleanup_keeps_region_mapped_while_buffers_are_exported(
     would let the NIC write into reused address space. The pathname still goes."""
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
     region = SharedOffloadRegion(
-        engine_id=iid, num_chunks=8, rank=0, kv_bytes_per_chunk=PAGE_SIZE,
-        cpu_page_size=PAGE_SIZE, num_segments=num_segments,
+        engine_id=iid,
+        num_chunks=8,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        num_segments=num_segments,
     )
     if export_kind == "ctypes":
         export = ctypes.c_char.from_buffer(_raw_buffer(region.mmap_obj))
@@ -1973,8 +1984,14 @@ def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
         ctx.Process(
             target=_mp_barrier_construct_and_hold,
             args=(
-                iid, rank, num_workers, barrier, rank + 1, done_queue,
-                hold_event, replicated,
+                iid,
+                rank,
+                num_workers,
+                barrier,
+                rank + 1,
+                done_queue,
+                hold_event,
+                replicated,
             ),
         )
         for rank in range(num_workers)
@@ -1986,7 +2003,9 @@ def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
         for r in results:
             assert r["error"] is None, f"rank {r['rank']}: {r['error']}"
         if sys.platform != "win32":
-            assert len({r["inode"] for r in results}) == 1, "workers split onto two files"
+            assert len({r["inode"] for r in results}) == 1, (
+                "workers split onto two files"
+            )
         assert not any(r["path_exists"] for r in results)
         assert all(r["contents_match"] for r in results)
         assert sum(r["populate_calls"] for r in results) == num_workers
@@ -2186,8 +2205,11 @@ def test_segmented_mmap_failure_unlinks_creator_before_releasing_peers(
 
     with pytest.raises(OSError):
         SharedOffloadRegion(
-            engine_id=iid, num_chunks=5, rank=0,
-            kv_bytes_per_chunk=2 * PAGE_SIZE, cpu_page_size=PAGE_SIZE,
+            engine_id=iid,
+            num_chunks=5,
+            rank=0,
+            kv_bytes_per_chunk=2 * PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
             num_segments=3,
             barrier=lambda: seen_at_barrier.append(_backing_exists(path)),
         )
@@ -2270,23 +2292,53 @@ def test_windows_mapping_runs_view_map_outside_creation_lock(iid, monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows NUMA placement")
 def test_windows_gpu_host_node_selection(monkeypatch):
-    from vllm.platforms.cuda import NvmlCudaPlatform
     from vllm.v1.kv_offload.cpu import windows_mmap
 
     query = MagicMock(return_value=2)
-    fallback = MagicMock(return_value=0)
     monkeypatch.setattr(windows_mmap, "cuda_device_attribute", query)
     monkeypatch.setattr(windows_mmap, "numa_node_has_cpus", lambda n: n in (0, 2))
-    monkeypatch.setattr(NvmlCudaPlatform, "_get_nvml_numa_node", fallback)
     monkeypatch.setattr(windows_mmap, "_numa_highest_node", lambda: 0)
     assert windows_mmap.preferred_numa_node(1) is None
     query.assert_not_called()
-    assert NvmlCudaPlatform.get_device_numa_node(1) == 2
+    assert windows_mmap.cuda_host_numa_node(1) == 2
     query.assert_called_once_with(1, "CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID")
-    fallback.assert_not_called()
     query.return_value = 8
+    assert windows_mmap.cuda_host_numa_node(1) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NUMA placement")
+def test_windows_cuda_numa_fallback(monkeypatch):
+    pytest.importorskip("vllm._C_stable_libtorch")
+    from vllm.platforms.cuda import NvmlCudaPlatform
+    from vllm.v1.kv_offload.cpu import windows_mmap
+
+    query = MagicMock(side_effect=[2, None])
+    fallback = MagicMock(return_value=0)
+    monkeypatch.setattr(windows_mmap, "cuda_host_numa_node", query)
+    monkeypatch.setattr(NvmlCudaPlatform, "_get_nvml_numa_node", fallback)
+    assert NvmlCudaPlatform.get_device_numa_node(1) == 2
+    fallback.assert_not_called()
     assert NvmlCudaPlatform.get_device_numa_node(1) == 0
     fallback.assert_called_once_with(1)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows CUDA attributes")
+def test_cuda_attribute_retries_after_driver_failure(monkeypatch):
+    from vllm.v1.kv_offload.cpu import windows_mmap
+
+    driver = SimpleNamespace(
+        CUdevice_attribute=SimpleNamespace(TEST_ATTR=1),
+        CUresult=SimpleNamespace(CUDA_SUCCESS=0),
+        cuInit=MagicMock(side_effect=[(1,), (0,)]),
+        cuDeviceGet=lambda index: (0, index),
+        cuDeviceGetAttribute=lambda attr, device: (0, 0),
+    )
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(driver=driver))
+    monkeypatch.setattr(windows_mmap, "_cuda_attributes", {})
+    query = windows_mmap.cuda_device_attribute
+    assert query(42, "TEST_ATTR") is None
+    assert query(42, "TEST_ATTR") == 0
+    assert query(42, "TEST_ATTR") == 0
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows NUMA placement")
@@ -2317,7 +2369,7 @@ def test_windows_numa_node_placement_and_validation(iid, monkeypatch):
     )
     try:
         assert numa_calls == [0]
-        assert region.mmap_obj is not None
+        assert isinstance(region.mmap_obj, windows_mmap.WindowsSharedMapping)
         assert region.mmap_obj.numa_node == 0
         view = region.create_next_worker_view(PAGE_SIZE)
         view.fill_(11)
@@ -2358,15 +2410,15 @@ def test_windows_parallel_prefault_faults_target_pages_and_preserves_bytes(
         region_module, "_WINDOWS_PARALLEL_POPULATE_MIN_BYTES", 8 * PAGE_SIZE
     )
     pool_workers: list[int] = []
-    real_pool = region_module.concurrent.futures.ThreadPoolExecutor
+    import concurrent.futures
+
+    real_pool = concurrent.futures.ThreadPoolExecutor
 
     def spy_pool(*args, **kwargs):
         pool_workers.append(kwargs.get("max_workers", args[0] if args else 0))
         return real_pool(*args, **kwargs)
 
-    monkeypatch.setattr(
-        region_module.concurrent.futures, "ThreadPoolExecutor", spy_pool
-    )
+    monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", spy_pool)
     # 1) Single-worker private region coalesces all 16 chunks into one range.
     priv = SharedOffloadRegion(
         engine_id=f"{iid}-priv",

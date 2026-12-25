@@ -29,8 +29,6 @@ import torch
 
 import vllm.v1.kv_offload.cpu.shared_offload_region as sor
 from vllm.utils.system_utils import find_loaded_libraries
-from vllm.v1.kv_offload.cpu.gpu_worker import pin_mmap_region
-from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.simple_kv_offload.host_buffer import alloc_host_buffer
 
@@ -58,8 +56,12 @@ def check_cudart_lookup() -> dict[str, object]:
     }
     try:
         libs = find_loaded_libraries("libcudart")
+        if not libs:
+            return {"skipped": "CUDA runtime not found"}
         dll = ctypes.CDLL(libs[0])
         return {"resolved": os.path.basename(libs[0]), "loaded": bool(dll._handle)}
+    except (ValueError, OSError) as exc:
+        return {"skipped": str(exc)}
     finally:
         os.environ.pop("VLLM_CUDART_SO_PATH", None)
         for k, v in saved.items():
@@ -229,7 +231,10 @@ def check_gpu_pinning_and_transfer(
     if not torch.cuda.is_available():
         return {"skipped": "no CUDA device"}
 
-    torch.cuda.set_device(0)
+    from vllm.v1.kv_offload.cpu.gpu_worker import pin_mmap_region
+    from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
+
+    torch.accelerator.set_device_index(0)
     out: dict[str, object] = {"device_name": torch.cuda.get_device_name(0)}
 
     # 1) Multi-segment SharedOffloadRegion pin_mmap_region (whole-region)
@@ -258,18 +263,18 @@ def check_gpu_pinning_and_transfer(
         spans = list(zip(starts, starts[1:] + [src.nbytes]))
         src.fill_(42)
         gpu = torch.empty_like(src, device="cuda")
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         t0 = time.perf_counter()
         for start, end in spans:
             gpu[start:end].copy_(src[start:end], non_blocking=True)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         h2d_ms = (time.perf_counter() - t0) * 1000.0
 
         src.zero_()
         t0 = time.perf_counter()
         for start, end in spans:
             src[start:end].copy_(gpu[start:end], non_blocking=True)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         d2h_ms = (time.perf_counter() - t0) * 1000.0
 
         out["segmented_h2d_gbps"] = round((size_mb / 1024.0) / (h2d_ms / 1000.0), 2)
@@ -313,10 +318,10 @@ def check_gpu_pinning_and_transfer(
         entry: dict[str, object] = {"host_register_ok": ok, "register_ms": reg_ms}
         try:
             gpu = torch.empty(buf.shape, dtype=buf.dtype, device="cuda")
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             t0 = time.perf_counter()
             gpu.copy_(buf, non_blocking=True)
-            torch.cuda.synchronize()
+            torch.accelerator.synchronize()
             h2d_ms = (time.perf_counter() - t0) * 1000.0
             entry["h2d_gbps"] = round((size_mb / 1024.0) / (h2d_ms / 1000.0), 2)
             entry["data_match"] = bool((gpu == 17).all().item())

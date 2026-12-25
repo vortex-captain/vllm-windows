@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import mmap
 import sys
+import threading
 import time
 from unittest.mock import MagicMock
 
@@ -57,6 +58,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     MLAAttentionSpec,
 )
+from vllm.v1.simple_kv_offload import disk_backend
 from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
@@ -229,6 +231,8 @@ def _launch_and_wait(
     )
     deadline = time.time() + 10.0
     while not events and time.time() < deadline:
+        if isinstance(backend, DiskBackend):
+            backend.check_error()
         time.sleep(0.0005)
     assert events, "background copy was never enqueued"
     events[0][1].synchronize()
@@ -857,13 +861,129 @@ def test_disk_backend_alignment_only_required_for_direct_io(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows disk I/O")
+@pytest.mark.parametrize("failure", ["pin", "open", "truncate", "unpin"])
+def test_windows_disk_cleanup(tmp_path, monkeypatch, failure):
+    """Only successfully registered buffers are unpinned, even after errors."""
+    pinned: list[int] = []
+    released: list[int] = []
+
+    def fail(*args):
+        raise OSError("injected failure")
+
+    def pin(tensor):
+        if failure == "pin" and pinned:
+            fail()
+        pinned.append(tensor.data_ptr())
+
+    def unpin(tensor):
+        released.append(tensor.data_ptr())
+        if failure == "unpin" and len(released) == 1:
+            raise RuntimeError("unpin failed")
+
+    monkeypatch.setattr(disk_backend, "pin_tensor", pin)
+    monkeypatch.setattr(disk_backend, "unpin_tensor", unpin)
+    if failure == "open":
+        monkeypatch.setattr(disk_backend, "_open_windows_file", fail)
+    if failure == "truncate":
+        monkeypatch.setattr(disk_backend, "_set_windows_file_size", fail)
+    path = tmp_path / "failure.bin"
+    gpu = torch.zeros((2, BLOCK_BYTES), dtype=torch.int8, device="cuda")
+    backend = DiskBackend()
+    args = (
+        {"k": gpu},
+        gpu.device,
+        torch.cuda.Stream(),
+        torch.cuda.Stream(),
+        str(path),
+        2,
+        BLOCK_BYTES,
+    )
+    if failure == "unpin":
+        backend.init(*args)
+        backend.shutdown()
+    else:
+        with pytest.raises(OSError, match="injected failure"):
+            backend.init(*args)
+    assert pinned and sorted(released) == sorted(pinned)
+    assert not path.exists()
+    backend.shutdown()
+    assert len(released) == len(pinned)
+
+
+@pytest.mark.parametrize("store", [True, False])
+def test_disk_failure_reaches_worker_poll_and_submission(tmp_path, monkeypatch, store):
+    """A failed disk job cannot leave the scheduler waiting for a missing event."""
+    gpu = torch.zeros((2, BLOCK_BYTES), dtype=torch.int8, device="cuda")
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=gpu.nbytes,
+                layers=["k"],
+                layer_stride=gpu.nbytes,
+                block_stride=BLOCK_BYTES,
+            )
+        ],
+        kv_cache_groups=[],
+    )
+    worker = SimpleCPUOffloadWorker(
+        None,
+        config,
+        0,
+        kv_offload_backend="disk",
+        disk_path=str(tmp_path / "kv"),
+        disk_capacity_bytes=gpu.nbytes,
+        num_cpu_blocks=2,
+        use_page_cache=True,
+    )
+    worker.register_kv_caches({"k": gpu})
+
+    def fail(*args):
+        raise OSError("disk failed")
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(disk_backend, "_windows_io", fail)
+    else:
+        monkeypatch.setattr(disk_backend.os, "pwritev" if store else "preadv", fail)
+    metadata = (
+        SimpleCPUOffloadMetadata(
+            store_event=0, store_gpu_blocks=[0], store_cpu_blocks=[0]
+        )
+        if store
+        else SimpleCPUOffloadMetadata(
+            load_event=0, load_cpu_blocks=[0], load_gpu_blocks=[0]
+        )
+    )
+    worker.bind_connector_metadata(metadata)
+    submit = worker.wait_for_save if store else worker.start_load_kv
+    try:
+        submit()
+        with pytest.raises(RuntimeError, match="disk failed") as error:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if store:
+                    worker.build_connector_worker_meta()
+                else:
+                    worker.get_finished(set())
+                time.sleep(0.001)
+        assert isinstance(error.value.__cause__, OSError)
+        with pytest.raises(RuntimeError, match="disk failed"):
+            submit()
+    finally:
+        worker.shutdown()
+
+
 @pytest.mark.parametrize("use_page_cache", [True, False])
-def test_windows_disk_round_trip(tmp_path, use_page_cache):
+def test_disk_round_trip(tmp_path, use_page_cache, monkeypatch):
     """Unaligned layers form aligned blocks, including binary CR/LF bytes."""
     path = tmp_path / "offload.bin"
     raw = torch.arange(4 * BLOCK_BYTES, device="cuda").to(torch.int8).view(4, -1)
     raw[:, 0] = torch.arange(4, device="cuda", dtype=torch.int8)
-    caches = {"k": raw[:, :1536].contiguous(), "v": raw[:, 1536:].contiguous()}
+    if sys.platform == "win32" or use_page_cache:
+        caches = {"k": raw[:, :1536].contiguous(), "v": raw[:, 1536:].contiguous()}
+    else:
+        # Linux O_DIRECT also requires every vector element to be aligned.
+        caches = {"kv": raw.clone()}
     backend = DiskBackend()
     backend.init(
         caches,
@@ -876,13 +996,49 @@ def test_windows_disk_round_trip(tmp_path, use_page_cache):
         use_page_cache=use_page_cache,
     )
     try:
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         _launch_and_wait(backend, [3, 1, 0, 2], is_store=True)
         for cache in caches.values():
             cache.zero_()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         _launch_and_wait(backend, [2, 0, 3, 1], is_store=False)
         assert torch.equal(torch.cat(list(caches.values()), dim=1), raw)
+        if sys.platform != "win32":
+            return
+        # Hold a store in the OS call until a disjoint read completes.
+        writing, loaded = threading.Event(), threading.Event()
+        io = disk_backend._windows_io
+
+        def overlap(fd, view, offset, write):
+            if write:
+                writing.set()
+                assert loaded.wait(5)
+            return io(fd, view, offset, write)
+
+        monkeypatch.setattr(disk_backend, "_windows_io", overlap)
+        for cache in caches.values():
+            cache[0].zero_()
+            cache[1].fill_(71)
+        torch.accelerator.synchronize()
+        events: list[tuple[int, torch.Event]] = []
+        backend.launch_copy([1], [1], True, 1, events)
+        assert writing.wait(5)
+        try:
+            _launch_and_wait(backend, [0], is_store=False)
+        finally:
+            loaded.set()
+        assert torch.equal(torch.cat([t[0] for t in caches.values()]), raw[0])
+        deadline = time.monotonic() + 5
+        while not events and time.monotonic() < deadline:
+            backend.check_error()
+            time.sleep(0.001)
+        assert events
+        events[0][1].synchronize()
+        for cache in caches.values():
+            cache[1].zero_()
+        torch.accelerator.synchronize()
+        _launch_and_wait(backend, [1], is_store=False)
+        assert all((t[1] == 71).all() for t in caches.values())
     finally:
         backend.shutdown()
     assert not path.exists()

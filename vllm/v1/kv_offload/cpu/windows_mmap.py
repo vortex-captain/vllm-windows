@@ -5,12 +5,16 @@
 import contextlib
 import ctypes
 import functools
+import sys
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from ctypes import wintypes
 
 from vllm.logger import init_logger
+
+if sys.platform != "win32":
+    raise ImportError("Windows section mappings require Windows")
 
 logger = init_logger(__name__)
 
@@ -68,13 +72,15 @@ def _numa_api():
     dll.GetNumaHighestNodeNumber.argtypes = [ctypes.POINTER(wintypes.ULONG)]
     dll.GetNumaHighestNodeNumber.restype = wintypes.BOOL
     dll.GetNumaNodeProcessorMaskEx.argtypes = [
-        wintypes.USHORT, ctypes.POINTER(_GroupAffinity)
+        wintypes.USHORT,
+        ctypes.POINTER(_GroupAffinity),
     ]
     dll.GetNumaNodeProcessorMaskEx.restype = wintypes.BOOL
     dll.GetCurrentProcessorNumberEx.argtypes = [ctypes.POINTER(_ProcessorNumber)]
     dll.GetCurrentProcessorNumberEx.restype = None
     dll.GetNumaProcessorNodeEx.argtypes = [
-        ctypes.POINTER(_ProcessorNumber), ctypes.POINTER(wintypes.USHORT)
+        ctypes.POINTER(_ProcessorNumber),
+        ctypes.POINTER(wintypes.USHORT),
     ]
     dll.GetNumaProcessorNodeEx.restype = wintypes.BOOL
     return dll
@@ -98,9 +104,14 @@ def _numa_highest_node() -> int:
     return int(highest.value)
 
 
-@functools.cache
+_cuda_attributes: dict[tuple[int, str], int] = {}
+
+
 def cuda_device_attribute(device_index: int, name: str) -> int | None:
     """Read an optional CUDA driver attribute for a visible device ordinal."""
+    key = (device_index, name)
+    if key in _cuda_attributes:
+        return _cuda_attributes[key]
     try:
         from cuda.bindings import driver
     except (ImportError, OSError):
@@ -116,6 +127,7 @@ def cuda_device_attribute(device_index: int, name: str) -> int | None:
         if status == driver.CUresult.CUDA_SUCCESS:
             status, value = driver.cuDeviceGetAttribute(attr, device)
             if status == driver.CUresult.CUDA_SUCCESS:
+                _cuda_attributes[key] = value
                 return value
     logger.debug("Cannot query %s on GPU %d: %s", name, device_index, status)
     return None
@@ -137,7 +149,7 @@ def preferred_numa_node(device_index: int | None = None) -> int | None:
             import torch
 
             if torch.cuda.is_available():
-                device_index = torch.cuda.current_device()
+                device_index = torch.accelerator.current_device_index()
         except Exception:
             device_index = None
     if device_index is not None:
@@ -156,9 +168,11 @@ def preferred_numa_node(device_index: int | None = None) -> int | None:
     proc = _ProcessorNumber()
     api.GetCurrentProcessorNumberEx(ctypes.byref(proc))
     node_id = wintypes.USHORT()
-    if api.GetNumaProcessorNodeEx(ctypes.byref(proc), ctypes.byref(node_id)):
-        if 0 <= node_id.value <= highest:
-            return int(node_id.value)
+    if (
+        api.GetNumaProcessorNodeEx(ctypes.byref(proc), ctypes.byref(node_id))
+        and 0 <= node_id.value <= highest
+    ):
+        return int(node_id.value)
     return None
 
 
@@ -172,16 +186,24 @@ def _priv_api():
 
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     advapi32.OpenProcessToken.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
     ]
     advapi32.OpenProcessToken.restype = wintypes.BOOL
     advapi32.LookupPrivilegeValueW.argtypes = [
-        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(_Luid)
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(_Luid),
     ]
     advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
     advapi32.AdjustTokenPrivileges.argtypes = [
-        wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(_TokenPrivileges),
-        wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+        wintypes.HANDLE,
+        wintypes.BOOL,
+        ctypes.POINTER(_TokenPrivileges),
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
     ]
     advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
     return k32, advapi32
@@ -226,9 +248,7 @@ def _release_virtual_alloc(base: int) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def alloc_large_page_buffer(
-    nbytes: int, numa_node: int | None = None
-) -> memoryview:
+def alloc_large_page_buffer(nbytes: int, numa_node: int | None = None) -> memoryview:
     """Allocate a private Windows large-page buffer backed by VirtualAlloc2."""
     if numa_node is not None and numa_node < 0:
         raise ValueError(f"Invalid NUMA node: {numa_node}")
@@ -252,12 +272,14 @@ def alloc_large_page_buffer(
     )
     ext_ptr = ctypes.byref(ext_param) if ext_param is not None else None
     ext_count = 1 if ext_param is not None else 0
-    base = _checked(_api().VirtualAlloc2(
-        None, None, nbytes, _MEM_RESERVE_COMMIT_LARGE_PAGES, 4, ext_ptr, ext_count
-    ))
+    base = _checked(
+        _api().VirtualAlloc2(
+            None, None, nbytes, _MEM_RESERVE_COMMIT_LARGE_PAGES, 4, ext_ptr, ext_count
+        )
+    )
     arr = (ctypes.c_ubyte * nbytes).from_address(base)
     finalizer = weakref.finalize(arr, _release_virtual_alloc, base)
-    finalizer.atexit = False
+    finalizer.atexit = False  # type: ignore[misc]  # Writable property, not a slot.
     return memoryview(arr)
 
 
@@ -270,19 +292,32 @@ def _api():
     handle = wintypes.HANDLE
     signatures = {
         "CreateFileMappingW": (
-            [handle, pointer, dword, dword, dword, wintypes.LPCWSTR], handle
+            [handle, pointer, dword, dword, dword, wintypes.LPCWSTR],
+            handle,
         ),
         "CreateFileMappingNumaW": (
-            [handle, pointer, dword, dword, dword, wintypes.LPCWSTR, dword], handle
+            [handle, pointer, dword, dword, dword, wintypes.LPCWSTR, dword],
+            handle,
         ),
         "OpenFileMappingW": ([dword, wintypes.BOOL, wintypes.LPCWSTR], handle),
         "MapViewOfFile3": (
-            [handle, handle, pointer, ctypes.c_ulonglong, size, dword, dword,
-             pointer, dword], pointer
+            [
+                handle,
+                handle,
+                pointer,
+                ctypes.c_ulonglong,
+                size,
+                dword,
+                dword,
+                pointer,
+                dword,
+            ],
+            pointer,
         ),
         "UnmapViewOfFile": ([pointer], wintypes.BOOL),
         "VirtualAlloc2": (
-            [handle, pointer, size, dword, dword, pointer, dword], pointer
+            [handle, pointer, size, dword, dword, pointer, dword],
+            pointer,
         ),
         "VirtualFree": ([pointer, size, dword], wintypes.BOOL),
         "CreateMutexW": ([pointer, wintypes.BOOL, wintypes.LPCWSTR], handle),
@@ -356,14 +391,14 @@ def _release_mapping(views: list[int], handles: list[int]) -> None:
 class WindowsSharedMapping:
     """Named backing sections mapped into one address range.
 
-    ``buffer`` returns a fresh buffer-protocol object so consumers keep the
+    `buffer` returns a fresh buffer-protocol object so consumers keep the
     allocation alive independently. Closing is refused while an export survives.
     No Python 3.12-only buffer protocol hooks are needed.
     """
 
     def __init__(
         self,
-        segments: list[tuple[str | None, int, int]],
+        segments: Sequence[tuple[str | None, int, int]],
         creator_memory_check: Callable[[int], None] | None = None,
         *,
         private: bool = False,
@@ -380,11 +415,13 @@ class WindowsSharedMapping:
         self.numa_node = numa_node
         placeholders = []
         api = _api()
-        lock = (
-            contextlib.nullcontext()
-            if private
-            else _creation_lock(segments[0][0])
-        )
+        first_name = segments[0][0]
+        if private:
+            lock: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+        else:
+            if not first_name:
+                raise ValueError("Shared mappings require a section name")
+            lock = _creation_lock(first_name)
         # Hold the creation lock only while publishing/opening section handles;
         # process-local address reservation and view mapping run concurrently.
         with lock:
@@ -410,14 +447,21 @@ class WindowsSharedMapping:
                         target_name = None if private else name
                         if numa_node is not None:
                             handle = api.CreateFileMappingNumaW(
-                                ctypes.c_void_p(-1), None, 4,
-                                length >> 32, length & 0xFFFFFFFF,
-                                target_name, numa_node,
+                                ctypes.c_void_p(-1),
+                                None,
+                                4,
+                                length >> 32,
+                                length & 0xFFFFFFFF,
+                                target_name,
+                                numa_node,
                             )
                         else:
                             handle = api.CreateFileMappingW(
-                                ctypes.c_void_p(-1), None, 4,
-                                length >> 32, length & 0xFFFFFFFF,
+                                ctypes.c_void_p(-1),
+                                None,
+                                4,
+                                length >> 32,
+                                length & 0xFFFFFFFF,
                                 target_name,
                             )
                     else:
@@ -443,9 +487,9 @@ class WindowsSharedMapping:
             with _LOCAL_VIEW_MAP_LOCK:
                 # Reserve once, then replace page-aligned pieces without an
                 # unmap/reserve race or a 64-KiB restriction on segment boundaries.
-                base = _checked(api.VirtualAlloc2(
-                    None, None, self._size, 0x42000, 1, None, 0
-                ))  # MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS
+                base = _checked(
+                    api.VirtualAlloc2(None, None, self._size, 0x42000, 1, None, 0)
+                )  # MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS
                 placeholders.append((base, self._size))
                 for handle, (_, offset, length) in zip(self._handles, segments):
                     address = base + offset
@@ -453,13 +497,22 @@ class WindowsSharedMapping:
                     if length < remaining:
                         _checked(api.VirtualFree(address, length, 0x8002))
                         placeholders.remove((address, remaining))
-                        placeholders.extend([
-                            (address, length), (address + length, remaining - length)
-                        ])  # MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER splits it.
-                    mapped = _checked(api.MapViewOfFile3(
-                        handle, ctypes.c_void_p(-1), address, 0, length,
-                        0x4000, 4, ext_ptr, ext_count,
-                    ))  # MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE
+                        placeholders.extend(
+                            [(address, length), (address + length, remaining - length)]
+                        )  # MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER splits it.
+                    mapped = _checked(
+                        api.MapViewOfFile3(
+                            handle,
+                            ctypes.c_void_p(-1),
+                            address,
+                            0,
+                            length,
+                            0x4000,
+                            4,
+                            ext_ptr,
+                            ext_count,
+                        )
+                    )  # MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE
                     self._views.append(mapped)
                     if mapped != address:
                         raise OSError("Section was not mapped at its reserved address")
@@ -470,7 +523,7 @@ class WindowsSharedMapping:
             )
             # Let process teardown reclaim live exports rather than unmap
             # memory out from under native users during Python atexit.
-            self._finalizer.atexit = False
+            self._finalizer.atexit = False  # type: ignore[misc]  # Writable property.
         except BaseException:
             try:
                 _release_mapping(self._views, self._handles)
@@ -523,6 +576,6 @@ class WindowsSharedMapping:
                 self._finalizer = weakref.finalize(
                     remaining, _release_mapping, self._views, self._handles
                 )
-                self._finalizer.atexit = False
+                self._finalizer.atexit = False  # type: ignore[misc]  # Writable property.
                 raise BufferError("Offload mapping still has exported buffers")
         _unmap_views(self._views)
