@@ -356,7 +356,7 @@ PyObject* create_tuple_from_c_mixed(unsigned long long a, unsigned long long b,
 // Our exported C functions that call Python:
 
 // use CUstream instead of cudaStream_t, to avoid including cuda_runtime_api.h
-void* my_malloc(ssize_t size, int device, CUstream stream) {
+Py_EXPORTED_SYMBOL void* my_malloc(ssize_t size, int device, CUstream stream) {
   ensure_context(device);
 
   // first allocation, align the size, and reserve an address, and also allocate
@@ -488,7 +488,8 @@ void* my_malloc(ssize_t size, int device, CUstream stream) {
 }
 
 // use CUstream instead of cudaStream_t, to avoid including cuda_runtime_api.h
-void my_free(void* ptr, ssize_t size, int device, CUstream stream) {
+Py_EXPORTED_SYMBOL void my_free(void* ptr, ssize_t size, int device,
+                                CUstream stream) {
   // get memory handle from the pointer
   if (!g_python_free_callback) {
     std::cerr << "ERROR: g_python_free_callback not set.\n";
