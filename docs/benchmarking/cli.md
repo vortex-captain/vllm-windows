@@ -1690,9 +1690,11 @@ flips a near-tie between tokens. The benchmark then exits with status 1.
 The per-iteration JSON retains the observed timings. Only verified starts
 contribute to the summaries.
 
-Shutdown sends SIGTERM to the root process. If it fails to exit within 30
-seconds, the benchmark marks the iteration failed and skips later starts.
-It sends SIGKILL to the process group to clear any remaining workers.
+On POSIX, shutdown sends SIGTERM to the root process and then SIGKILL to the
+process group to clear any remaining workers. On Windows, it terminates the
+root process and then its job object, which includes any surviving workers.
+If the root process fails to exit within 30 seconds, the benchmark marks the
+iteration failed and skips later starts.
 
 Cold starts use empty `VLLM_CACHE_ROOT`, TorchInductor and Triton caches.
 Other libraries' caches follow the environment. Warmup and warm starts reuse

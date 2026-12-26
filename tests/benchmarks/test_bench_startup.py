@@ -42,7 +42,12 @@ def test_bench_startup_serves_matching_completion_after_restart(tmp_path):
         "--output-json",
         str(output),
     ]
-    subprocess.run(cmd, check=True, timeout=900)
+    try:
+        subprocess.run(cmd, check=True, timeout=900)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        for log in sorted(tmp_path.glob("startup-logs-*/*.log")):
+            print(f"{log.name}:\n{log.read_text(errors='replace')[-8000:]}")
+        raise
     results = json.loads(output.read_text())
     for phase in ("cold", "warm"):
         assert results[f"{phase}_verified_starts"] == 1

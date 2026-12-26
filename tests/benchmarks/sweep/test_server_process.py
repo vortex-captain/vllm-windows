@@ -10,32 +10,32 @@ import pytest
 
 from vllm.benchmarks.sweep.server import ServerProcess
 
-pytestmark = [
-    pytest.mark.skip_global_cleanup,
-    pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX process groups"),
-]
+pytestmark = pytest.mark.skip_global_cleanup
 
 
 @pytest.mark.parametrize("stop_kwargs", [{}, {"grace_period": 1.0}])
 @pytest.mark.parametrize("parent_exits", [False, True])
 def test_stop_cleans_up_server_process_group(parent_exits: bool, stop_kwargs):
     """Sweep cleanup must terminate workers even if the server already exited."""
-    script = """
-import os
+    worker = """
 import signal
 import socket
 import sys
 
 with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
-    if os.fork() == 0:
-        # A graceful stop should signal the parent and allow it to drain workers.
-        signal.signal(signal.SIGTERM, lambda *_: connection.sendall(b"T"))
-        connection.sendall(b"R")
-        connection.recv(1)
-    elif sys.argv[2] == "True":
-        os._exit(1)
-    else:
-        signal.pause()
+    # A graceful stop should signal the parent and allow it to drain workers.
+    signal.signal(signal.SIGTERM, lambda *_: connection.sendall(b"T"))
+    connection.sendall(b"R")
+    connection.recv(1)
+"""
+    script = """
+import subprocess
+import sys
+
+worker = subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+if sys.argv[3] == "True":
+    sys.exit(1)
+worker.wait()
 """
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -46,6 +46,7 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
                 sys.executable,
                 "-c",
                 script,
+                worker,
                 str(listener.getsockname()[1]),
                 str(parent_exits),
             ],
@@ -65,11 +66,16 @@ with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as connection:
                     forced = server.stop(**stop_kwargs)
                     assert forced is ("grace_period" not in stop_kwargs)
                     assert server.stop() is False
-                    assert connection.recv(1) == b"", "Server worker is still alive"
+                    # Windows may reset the socket instead of sending EOF.
+                    with contextlib.suppress(ConnectionResetError):
+                        assert connection.recv(1) == b"", "Server worker is still alive"
                     assert process.returncode is not None, "Server was not reaped"
         finally:
             # Keep failing regressions from leaking the deliberately orphaned worker.
             if server._server_process.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(server._server_process.pid, signal.SIGKILL)
+                    if sys.platform == "win32":
+                        server._server_process.kill()
+                    else:
+                        os.killpg(server._server_process.pid, signal.SIGKILL)
                 server._server_process.wait(timeout=10)
