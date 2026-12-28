@@ -7,6 +7,7 @@ including env var parsing, path detection, and deduplication.
 """
 
 import os
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -19,7 +20,21 @@ from vllm.env_override import (
     _maybe_set_cuda_compatibility_path,
 )
 
+requires_ld_library_path = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows does not use LD_LIBRARY_PATH"
+)
 
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only")
+def test_cuda_compatibility_path_ignored_on_windows(monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_ENABLE_CUDA_COMPATIBILITY", "1")
+    monkeypatch.setenv("VLLM_CUDA_COMPATIBILITY_PATH", str(tmp_path))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "existing")
+    _maybe_set_cuda_compatibility_path()
+    assert os.environ["LD_LIBRARY_PATH"] == "existing"
+
+
+@requires_ld_library_path
 class TestCudaCompatibilityEnvParsing:
     """Test VLLM_ENABLE_CUDA_COMPATIBILITY env var parsing."""
 
@@ -56,6 +71,7 @@ class TestCudaCompatibilityEnvParsing:
         assert str(compat_dir) in ld_path
 
 
+@requires_ld_library_path
 class TestCudaCompatibilityPathDetection:
     """Test path detection: custom override, conda, default."""
 
@@ -112,9 +128,10 @@ class TestCudaCompatibilityPathDetection:
         ):
             _maybe_set_cuda_compatibility_path()
         ld_path = os.environ.get("LD_LIBRARY_PATH", "")
-        assert os.path.normpath("/usr/local/cuda-12.8/compat") in ld_path
+        assert "/usr/local/cuda-12.8/compat" in ld_path
 
 
+@requires_ld_library_path
 class TestCudaCompatibilityLdPathManipulation:
     """Test LD_LIBRARY_PATH prepend and deduplication logic."""
 
@@ -134,7 +151,7 @@ class TestCudaCompatibilityLdPathManipulation:
         compat_dir.mkdir()
         monkeypatch.setenv("VLLM_ENABLE_CUDA_COMPATIBILITY", "1")
         monkeypatch.setenv("VLLM_CUDA_COMPATIBILITY_PATH", str(compat_dir))
-        monkeypatch.setenv("LD_LIBRARY_PATH", f"/usr/lib{os.pathsep}/other/lib")
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib:/other/lib")
         _maybe_set_cuda_compatibility_path()
         ld_path = os.environ["LD_LIBRARY_PATH"]
         parts = ld_path.split(os.pathsep)
@@ -150,7 +167,7 @@ class TestCudaCompatibilityLdPathManipulation:
         monkeypatch.setenv("VLLM_CUDA_COMPATIBILITY_PATH", str(compat_dir))
         monkeypatch.setenv(
             "LD_LIBRARY_PATH",
-            f"/usr/lib{os.pathsep}{compat_dir}{os.pathsep}/other/lib",
+            f"/usr/lib:{compat_dir}:/other/lib",
         )
         _maybe_set_cuda_compatibility_path()
         ld_path = os.environ["LD_LIBRARY_PATH"]
@@ -162,7 +179,7 @@ class TestCudaCompatibilityLdPathManipulation:
         """If compat path is already first, don't modify LD_LIBRARY_PATH."""
         compat_dir = tmp_path / "compat"
         compat_dir.mkdir()
-        original = f"{compat_dir}{os.pathsep}/usr/lib"
+        original = f"{compat_dir}:/usr/lib"
         monkeypatch.setenv("VLLM_ENABLE_CUDA_COMPATIBILITY", "1")
         monkeypatch.setenv("VLLM_CUDA_COMPATIBILITY_PATH", str(compat_dir))
         monkeypatch.setenv("LD_LIBRARY_PATH", original)

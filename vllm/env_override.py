@@ -60,6 +60,9 @@ def _maybe_set_cuda_compatibility_path():
     datacenter NVIDIA GPUs. Consumer GPUs (GeForce, RTX) do not support it
     and will get Error 803 if compat libs are loaded.
     """
+    if sys.platform == "win32":
+        return
+
     enable = os.environ.get("VLLM_ENABLE_CUDA_COMPATIBILITY", "0").strip().lower() in (
         "1",
         "true",
