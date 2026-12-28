@@ -93,10 +93,9 @@ class TestCudaCompatibilityPathDetection:
             _maybe_set_cuda_compatibility_path()
         assert os.environ.get("LD_LIBRARY_PATH", "") == ""
 
-    def test_default_cuda_path_fallback(self, monkeypatch, tmp_path):
+    def test_default_cuda_path_fallback(self, monkeypatch):
         """Falls back to /usr/local/cuda-{ver}/compat via torch version."""
-        fake_cuda = tmp_path / "cuda-12.8" / "compat"
-        fake_cuda.mkdir(parents=True)
+        default_path = "/usr/local/cuda-12.8/compat"
         monkeypatch.setenv("VLLM_ENABLE_CUDA_COMPATIBILITY", "1")
         monkeypatch.delenv("VLLM_CUDA_COMPATIBILITY_PATH", raising=False)
         monkeypatch.delenv("CONDA_PREFIX", raising=False)
@@ -105,14 +104,11 @@ class TestCudaCompatibilityPathDetection:
             patch("vllm.env_override._get_torch_cuda_version", return_value="12.8"),
             patch(
                 "vllm.env_override.os.path.isdir",
-                side_effect=lambda p: (
-                    p == "/usr/local/cuda-12.8/compat" or os.path.isdir(p)
-                ),
+                side_effect=lambda p: p == default_path,
             ),
         ):
             _maybe_set_cuda_compatibility_path()
-        ld_path = os.environ.get("LD_LIBRARY_PATH", "")
-        assert "/usr/local/cuda-12.8/compat" in ld_path
+        assert os.environ["LD_LIBRARY_PATH"] == os.path.normpath(default_path)
 
 
 class TestCudaCompatibilityLdPathManipulation:
@@ -134,13 +130,11 @@ class TestCudaCompatibilityLdPathManipulation:
         compat_dir.mkdir()
         monkeypatch.setenv("VLLM_ENABLE_CUDA_COMPATIBILITY", "1")
         monkeypatch.setenv("VLLM_CUDA_COMPATIBILITY_PATH", str(compat_dir))
-        monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib:/other/lib")
+        existing = ["/usr/lib", "/other/lib"]
+        monkeypatch.setenv("LD_LIBRARY_PATH", os.pathsep.join(existing))
         _maybe_set_cuda_compatibility_path()
-        ld_path = os.environ["LD_LIBRARY_PATH"]
-        parts = ld_path.split(os.pathsep)
-        assert parts[0] == str(compat_dir)
-        assert "/usr/lib" in parts
-        assert "/other/lib" in parts
+        parts = os.environ["LD_LIBRARY_PATH"].split(os.pathsep)
+        assert parts == [str(compat_dir), *existing]
 
     def test_deduplicates_existing_compat_path(self, monkeypatch, tmp_path):
         """If compat path already in LD_LIBRARY_PATH, move to front."""
@@ -150,19 +144,17 @@ class TestCudaCompatibilityLdPathManipulation:
         monkeypatch.setenv("VLLM_CUDA_COMPATIBILITY_PATH", str(compat_dir))
         monkeypatch.setenv(
             "LD_LIBRARY_PATH",
-            f"/usr/lib:{compat_dir}:/other/lib",
+            os.pathsep.join(["/usr/lib", str(compat_dir), "/other/lib"]),
         )
         _maybe_set_cuda_compatibility_path()
-        ld_path = os.environ["LD_LIBRARY_PATH"]
-        parts = ld_path.split(os.pathsep)
-        assert parts[0] == str(compat_dir)
-        assert parts.count(str(compat_dir)) == 1
+        parts = os.environ["LD_LIBRARY_PATH"].split(os.pathsep)
+        assert parts == [str(compat_dir), "/usr/lib", "/other/lib"]
 
     def test_already_at_front_is_noop(self, monkeypatch, tmp_path):
         """If compat path is already first, don't modify LD_LIBRARY_PATH."""
         compat_dir = tmp_path / "compat"
         compat_dir.mkdir()
-        original = f"{compat_dir}:/usr/lib"
+        original = os.pathsep.join([str(compat_dir), "/usr/lib"])
         monkeypatch.setenv("VLLM_ENABLE_CUDA_COMPATIBILITY", "1")
         monkeypatch.setenv("VLLM_CUDA_COMPATIBILITY_PATH", str(compat_dir))
         monkeypatch.setenv("LD_LIBRARY_PATH", original)
