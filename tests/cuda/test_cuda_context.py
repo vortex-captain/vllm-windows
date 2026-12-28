@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import ctypes
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -10,44 +9,21 @@ import torch
 from vllm.platforms import current_platform
 
 
-def check_cuda_context():
-    """Check CUDA driver context status."""
-    try:
-        cuda = ctypes.CDLL("libcuda.so")
-        device = ctypes.c_int()
-        result = cuda.cuCtxGetDevice(ctypes.byref(device))
-        return (True, device.value) if result == 0 else (False, None)
-    except Exception:
-        return False, None
-
-
 def run_cuda_test_in_thread(device_input, expected_device_id):
     """Run CUDA context test in separate thread for isolation."""
-    try:
-        # New thread should have no CUDA context initially
-        valid_before, device_before = check_cuda_context()
-        if valid_before:
-            return (
-                False,
-                (
-                    "CUDA context should not exist in new thread, "
-                    f"got device {device_before}"
-                ),
-            )
+    from cuda.bindings import driver
 
-        # Test setting CUDA context
-        current_platform.set_device(device_input)
+    status, _ = driver.cuCtxGetDevice()
+    assert status in (
+        driver.CUresult.CUDA_ERROR_NOT_INITIALIZED,
+        driver.CUresult.CUDA_ERROR_INVALID_CONTEXT,
+    )
 
-        # Verify context is created correctly
-        valid_after, device_id = check_cuda_context()
-        if not valid_after:
-            return False, "CUDA context should be valid after set_cuda_context"
-        if device_id != expected_device_id:
-            return False, f"Expected device {expected_device_id}, got {device_id}"
+    current_platform.set_device(device_input)
 
-        return True, "Success"
-    except Exception as e:
-        return False, f"Exception in thread: {str(e)}"
+    status, device = driver.cuCtxGetDevice()
+    assert status == driver.CUresult.CUDA_SUCCESS
+    assert int(device) == expected_device_id
 
 
 class TestSetCudaContext:
@@ -69,8 +45,7 @@ class TestSetCudaContext:
             future = executor.submit(
                 run_cuda_test_in_thread, device_input, expected_device_id
             )
-            success, message = future.result(timeout=30)
-        assert success, message
+            future.result(timeout=30)
 
     @pytest.mark.skipif(
         not current_platform.is_cuda_alike(), reason="CUDA/ROCm not available"
