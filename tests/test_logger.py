@@ -344,6 +344,7 @@ def test_an_error_is_raised_when_custom_logging_config_is_invalid_json(
 )
 def test_an_error_is_raised_when_custom_logging_config_is_unexpected_json(
     monkeypatch,
+    tmp_path,
     unexpected_config: Any,
 ):
     """This test calls _configure_vllm_root_logger again to test custom logging
@@ -351,7 +352,7 @@ def test_an_error_is_raised_when_custom_logging_config_is_unexpected_json(
     configuration occurs."""
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "1")
 
-    with NamedTemporaryFile(encoding="utf-8", mode="w") as logging_config_file:
+    with (tmp_path / "config.json").open("w", encoding="utf-8") as logging_config_file:
         logging_config_file.write(json.dumps(unexpected_config))
         logging_config_file.flush()
         monkeypatch.setenv("VLLM_LOGGING_CONFIG_PATH", logging_config_file.name)
@@ -361,7 +362,7 @@ def test_an_error_is_raised_when_custom_logging_config_is_unexpected_json(
         assert "Invalid logging config. Expected dict, got" in str(ex_info)
 
 
-def test_custom_logging_config_is_parsed_and_used_when_provided(monkeypatch):
+def test_custom_logging_config_is_parsed_and_used_when_provided(monkeypatch, tmp_path):
     """This test calls _configure_vllm_root_logger again to test custom logging
     config behavior, however mocks are used to ensure no changes in behavior or
     configuration occur."""
@@ -376,7 +377,7 @@ def test_custom_logging_config_is_parsed_and_used_when_provided(monkeypatch):
         },
         "version": 1,
     }
-    with NamedTemporaryFile(encoding="utf-8", mode="w") as logging_config_file:
+    with (tmp_path / "config.json").open("w", encoding="utf-8") as logging_config_file:
         logging_config_file.write(json.dumps(valid_logging_config))
         logging_config_file.flush()
         monkeypatch.delenv("VLLM_LOGGING_CONFIG_PATH", raising=False)
