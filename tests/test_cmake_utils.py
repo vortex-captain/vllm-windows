@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+_CMAKE_UTILS = (Path(__file__).parents[1] / "cmake" / "utils.cmake").as_posix()
+
 
 def _get_cmake_bin() -> str:
     cmake = shutil.which("cmake")
@@ -20,33 +22,14 @@ def _get_cmake_bin() -> str:
     return "cmake"
 
 
-def test_exact_family_arch_precedes_generic_family_fallback(tmp_path: Path):
-    repo_root = Path(__file__).parents[1]
-    script = tmp_path / "test_cuda_archs.cmake"
-    script.write_text(
-        f"""
-cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "utils.cmake"}")
-cuda_archs_loose_intersection(
-  actual "10.0f;10.7f" "10.7")
-if(NOT "${{actual}}" STREQUAL "10.7f")
-  message(FATAL_ERROR "Expected 10.7f, got '${{actual}}'")
-endif()
-"""
-    )
-
-    subprocess.run([_get_cmake_bin(), "-P", script], check=True)
-
-
 def _check_loose_intersection(
     tmp_path: Path, src_archs: str, tgt_archs: str, expected: str
 ):
-    repo_root = Path(__file__).parents[1]
     script = tmp_path / "test_cuda_archs.cmake"
     script.write_text(
         f"""
 cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "utils.cmake"}")
+include("{_CMAKE_UTILS}")
 cuda_archs_loose_intersection(actual "{src_archs}" "{tgt_archs}")
 if(NOT "${{actual}}" STREQUAL "{expected}")
   message(FATAL_ERROR "Expected '{expected}', got '${{actual}}'")
@@ -55,6 +38,10 @@ endif()
     )
 
     subprocess.run([_get_cmake_bin(), "-P", script], check=True)
+
+
+def test_exact_family_arch_precedes_generic_family_fallback(tmp_path: Path):
+    _check_loose_intersection(tmp_path, "10.0f;10.7f", "10.7", "10.7f")
 
 
 @pytest.mark.parametrize(
@@ -86,12 +73,11 @@ def test_extract_archs_prefers_sass_target_over_corrupted_virtual_arch(
     """Torch's autodetection can emit a bogus arch=compute_* half (e.g.
     capability 12.1 corrupted to arch=compute_20,code=sm_121); the SASS
     target must win, while PTX-only entries keep the virtual arch."""
-    repo_root = Path(__file__).parents[1]
     script = tmp_path / "test_extract_archs.cmake"
     script.write_text(
         f"""
 cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "utils.cmake"}")
+include("{_CMAKE_UTILS}")
 extract_unique_cuda_archs_ascending(actual
   "-gencode arch=compute_20,code=sm_121;\
 -gencode arch=compute_80,code=sm_80;\
@@ -106,12 +92,11 @@ endif()
 
 
 def test_clear_cuda_gencode_flags(tmp_path: Path):
-    repo_root = Path(__file__).parents[1]
     script = tmp_path / "test_clear_flags.cmake"
     script.write_text(
         f"""
 cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "utils.cmake"}")
+include("{_CMAKE_UTILS}")
 set(CMAKE_CUDA_FLAGS "-Wall -gencode arch=compute_80,code=sm_80")
 clear_cuda_gencode_flags(CUDA_ARCH_FLAGS)
 if(NOT "${{CMAKE_CUDA_FLAGS}}" STREQUAL "-Wall ")
