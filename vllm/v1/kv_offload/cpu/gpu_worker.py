@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 import functools
+import sys
 import threading
 import time
 from collections import deque
@@ -214,6 +215,25 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 MIN_HOST_REGISTER_SAVED_BYTES = 3 * 1024**2
 
 
+def _clip_ranges_to_segments(
+    ranges: Iterator[tuple[int, int]],
+    segments: list[tuple[str, int, int]],
+) -> Iterator[tuple[int, int]]:
+    """Split (offset, size) ranges so none spans two Windows mapping views."""
+    bounds = [(seg_off, seg_off + seg_len) for _, seg_off, seg_len in segments]
+    for offset, size in ranges:
+        end = offset + size
+        for seg_start, seg_end in bounds:
+            if seg_end <= offset:
+                continue
+            if seg_start >= end:
+                break
+            lo = max(offset, seg_start)
+            hi = min(end, seg_end)
+            if hi > lo:
+                yield lo, hi - lo
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -237,15 +257,25 @@ def pin_mmap_region(
     max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
     rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
     chunk_size = rows_per_chunk * region._row_stride
-    ranges: Iterator[tuple[int, int]] = (
-        (offset, min(chunk_size, total_size - offset))
-        for offset in range(0, total_size, chunk_size)
-    )
+    if sys.platform == "win32" and len(region._segments) > 1:
+        # Keep each cudaHostRegister call inside one Windows MapViewOfFile3 view.
+        ranges: Iterator[tuple[int, int]] = (
+            (offset, min(chunk_size, seg_off + seg_len - offset))
+            for _, seg_off, seg_len in region._segments
+            for offset in range(seg_off, seg_off + seg_len, chunk_size)
+        )
+    else:
+        ranges = (
+            (offset, min(chunk_size, total_size - offset))
+            for offset in range(0, total_size, chunk_size)
+        )
     stride, slot, page = region._row_stride, region.cpu_page_size, region.page_size
     min_savings = max(page, MIN_HOST_REGISTER_SAVED_BYTES)
     if worker_slot_only and region.rank is not None and stride - slot >= min_savings:
         # Round each slot out to pages; the worker's next slot is a page away.
         ranges = region.iter_worker_slot_ranges()
+        if sys.platform == "win32" and len(region._segments) > 1:
+            ranges = _clip_ranges_to_segments(ranges, region._segments)
     else:
         reason = (
             "whole-region layout requested"
@@ -326,6 +356,7 @@ class SingleDirectionOffloadingHandler:
         gpu_to_cpu: bool,
         canonical_layout: bool = False,
         host_memory_is_pinned: bool = True,
+        registered_host_memory: bool = True,
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -337,8 +368,9 @@ class SingleDirectionOffloadingHandler:
             gpu_to_cpu: if True, transfer from GPU to CPU; otherwise CPU to GPU.
             canonical_layout: if True, CPU pages use the canonical layout
                 described by the refs' mappings.
-            host_memory_is_pinned: whether the CPU tensors are pinned, so GPU
-                kernels may dereference them directly.
+            host_memory_is_pinned: whether the CPU tensors are pinned.
+            registered_host_memory: whether host pointers may come from
+                cudaHostRegister rather than the CUDA pinned allocator.
 
         """
         assert len(cpu_tensors) > 0
@@ -351,8 +383,23 @@ class SingleDirectionOffloadingHandler:
         self.cpu_tensors = cpu_tensors
         self.gpu_to_cpu: bool = gpu_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
+        kernel_accessible = host_memory_is_pinned
+        if (
+            sys.platform == "win32"
+            and not gpu_to_cpu
+            and host_memory_is_pinned
+            and registered_host_memory
+            and current_platform.is_cuda()
+        ):
+            from vllm.v1.kv_offload.cpu.windows_mmap import cuda_device_attribute
+
+            # Triton consumes raw CPU addresses, not per-registration GPU aliases.
+            kernel_accessible = cuda_device_attribute(
+                torch.cuda.current_device(),
+                "CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM",
+            ) == 1
         self._swap_blocks_batch = _select_swap_blocks_fn(
-            layer_refs_per_group, gpu_to_cpu, host_memory_is_pinned
+            layer_refs_per_group, gpu_to_cpu, kernel_accessible
         )
         self.blocks_per_chunk = blocks_per_chunk
 
@@ -900,6 +947,7 @@ class CPUOffloadingWorker(OffloadingWorker):
             layer_refs_per_group=kv_caches.group_data_refs,
             canonical_layout=canonical_layout,
             host_memory_is_pinned=host_memory_is_pinned,
+            registered_host_memory=mmap_region is not None,
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
         self._load_handler = make_handler(gpu_to_cpu=False)

@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import os
 import queue
+import sys
 import threading
 
 import torch
@@ -31,6 +32,104 @@ logger = init_logger(__name__)
 
 O_DIRECT = getattr(os, "O_DIRECT", 0)
 _ALIGNMENT = 4096
+
+
+if sys.platform == "win32":
+    import _winapi
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    from vllm.utils.host_memory import unpin_tensor
+
+    def _open_windows_file(path: str, use_page_cache: bool) -> int:
+        # CREATE_NEW refuses existing links; delete on close even after a crash.
+        flags = 0x04000000 | _winapi.FILE_FLAG_OVERLAPPED
+        if not use_page_cache:
+            flags |= 0x20000000  # FILE_FLAG_NO_BUFFERING
+        handle = _winapi.CreateFile(
+            path, _winapi.GENERIC_READ | _winapi.GENERIC_WRITE, 0, 0, 1, flags, 0
+        )
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        except OSError:
+            _winapi.CloseHandle(handle)
+            raise
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    _kernel.CreateEventW.restype = wintypes.HANDLE
+    _kernel.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _kernel.SetFileInformationByHandle.restype = wintypes.BOOL
+    for _fn in (_kernel.ReadFile, _kernel.WriteFile):
+        _fn.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(_Overlapped),
+        ]
+        _fn.restype = wintypes.BOOL
+    _kernel.GetOverlappedResult.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_Overlapped),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+    ]
+    _kernel.GetOverlappedResult.restype = wintypes.BOOL
+
+    def _set_windows_file_size(fd: int, size: int) -> None:
+        # The CRT's ftruncate uses synchronous writes on extension, which
+        # are invalid for an overlapped handle.
+        eof = ctypes.c_int64(size)
+        if not _kernel.SetFileInformationByHandle(
+            msvcrt.get_osfhandle(fd), 6, ctypes.byref(eof), ctypes.sizeof(eof)
+        ):  # FileEndOfFileInfo
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _windows_io(fd: int, view: memoryview, offset: int, write: bool) -> int:
+        """Wait only for this operation; concurrent I/O has its own offset and event."""
+        if not 0 <= offset < 1 << 63 or view.nbytes > 0xFFFFFFFF:
+            raise OverflowError("Disk KV range exceeds Win32 file I/O limits")
+        handle = msvcrt.get_osfhandle(fd)
+        op = _kernel.WriteFile if write else _kernel.ReadFile
+        buf = ctypes.c_char.from_buffer(view)
+        count = wintypes.DWORD()
+        ov = _Overlapped(Offset=offset & 0xFFFFFFFF, OffsetHigh=offset >> 32)
+        ov.hEvent = _kernel.CreateEventW(None, True, False, None)
+        if not ov.hEvent:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not op(handle, ctypes.byref(buf), view.nbytes, None, ctypes.byref(ov)):
+                error = ctypes.get_last_error()
+                if error != _winapi.ERROR_IO_PENDING:
+                    raise ctypes.WinError(error)
+            if not _kernel.GetOverlappedResult(
+                handle, ctypes.byref(ov), ctypes.byref(count), True
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return count.value
+        finally:
+            _winapi.CloseHandle(ov.hEvent)
 
 
 def _alloc_aligned(num_slots: int, bpb: int) -> torch.Tensor:
@@ -77,6 +176,101 @@ class DiskBackend:
         self._load_slot_views: list[list[memoryview]] = []
         self._per_tensor_bpb: list[int] = []
         self._tensor_names: list[str] = []
+        if sys.platform == "win32":
+            self._error: Exception | None = None
+            self._pinned: list[torch.Tensor] = []
+            self._store_slots: list[BatchMemcpyParams] = []
+            self._load_slots: list[BatchMemcpyParams] = []
+
+    if sys.platform == "win32":
+
+        def _windows_slots(
+            self, gpu: dict[str, torch.Tensor], stream: torch.cuda.Stream, store: bool
+        ) -> list[BatchMemcpyParams]:
+            # DMA into one aligned block per slot. Each layer has its own
+            # base within the block, so no CPU packing copy is needed.
+            blocks = _alloc_aligned(self._num_buffer_slots, self._total_block_bytes)
+            pin_tensor(blocks)
+            self._pinned.append(blocks)
+            views = self._store_slot_views if store else self._load_slot_views
+            slots = []
+            for block in blocks:
+                parts = block.split(self._per_tensor_bpb)
+                cpu = {name: part.view(1, -1) for name, part in zip(gpu, parts)}
+                views.append([memoryview(block.numpy())])
+                if store:
+                    slots.append(
+                        build_params(
+                            gpu,
+                            cpu,
+                            stream,
+                            src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+                        )
+                    )
+                else:
+                    slots.append(
+                        build_params(
+                            cpu,
+                            gpu,
+                            stream,
+                            src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
+                        )
+                    )
+            return slots
+
+        def _windows_loop(
+            self, device: torch.device, stream: torch.cuda.Stream, store: bool
+        ) -> None:
+            try:
+                loop = self._store_loop if store else self._load_loop
+                loop(device, stream)
+            except Exception as exc:
+                logger.exception("Disk KV %s failed", "store" if store else "load")
+                self._error = exc.with_traceback(None)
+
+        def check_error(self) -> None:
+            if self._error is not None:
+                raise RuntimeError(
+                    f"Disk KV transfer failed: {self._error}"
+                ) from self._error
+
+        def _shutdown_windows(self) -> None:
+            if not self._shutdown:
+                self._shutdown = True
+                self._store_queue.put(None)
+                self._load_queue.put(None)
+            for thread in (self._store_thread, self._load_thread):
+                if thread is not None and thread.ident is not None:
+                    thread.join(timeout=10.0)
+                    if thread.is_alive():
+                        logger.warning(
+                            "Disk KV shutdown timed out; retaining active resources"
+                        )
+                        return
+            if self._fd >= 0:
+                try:
+                    os.close(self._fd)
+                except OSError:
+                    logger.warning("Failed to close disk KV file", exc_info=True)
+                self._fd = -1
+            if self._error is not None and self._pinned:
+                # I/O failure can interrupt the double-buffered DMA drain.
+                for stream in (self._store_stream, self._load_stream):
+                    if stream is not None:
+                        try:
+                            stream.synchronize()
+                        except RuntimeError:
+                            logger.warning("Failed to drain disk KV DMA", exc_info=True)
+            for tensor in reversed(self._pinned):
+                try:
+                    unpin_tensor(tensor)
+                except (RuntimeError, OSError):
+                    logger.warning("Failed to unpin disk KV buffer", exc_info=True)
+            self._pinned.clear()
+            self._store_slot_views.clear()
+            self._load_slot_views.clear()
+            self._store_slots.clear()
+            self._load_slots.clear()
 
     def init(
         self,
@@ -105,6 +299,33 @@ class DiskBackend:
             assert total_block_bytes % _ALIGNMENT == 0, (
                 f"total_block_bytes={total_block_bytes} not aligned to {_ALIGNMENT}"
             )
+
+        if sys.platform == "win32":
+            if self._shutdown or self._fd >= 0:
+                raise RuntimeError("Disk backend cannot be initialized twice")
+            with contextlib.ExitStack() as rollback:
+                rollback.callback(self.shutdown)
+                self._store_slots = self._windows_slots(gpu_caches, store_stream, True)
+                self._load_slots = self._windows_slots(gpu_caches, load_stream, False)
+                os.makedirs(os.path.dirname(disk_path) or ".", exist_ok=True)
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(disk_path)
+                self._fd = _open_windows_file(disk_path, use_page_cache)
+                _set_windows_file_size(self._fd, num_disk_slots * total_block_bytes)
+                self._store_thread = threading.Thread(
+                    target=self._windows_loop,
+                    args=(device, store_stream, True),
+                    daemon=True,
+                )
+                self._load_thread = threading.Thread(
+                    target=self._windows_loop,
+                    args=(device, load_stream, False),
+                    daemon=True,
+                )
+                self._store_thread.start()
+                self._load_thread.start()
+                rollback.pop_all()
+            return
 
         # Separate buffer pools for store and load threads
         self._store_buffer_caches = {}
@@ -195,10 +416,17 @@ class DiskBackend:
         events_list: list[tuple[int, torch.Event]],
         wait_event: torch.Event | None = None,
     ) -> None:
+        if sys.platform == "win32":
+            self.check_error()
+            if self._shutdown:
+                raise RuntimeError("Disk backend is shut down")
         q = self._store_queue if is_store else self._load_queue
         q.put((src_blocks, dst_blocks, event_idx, events_list, wait_event))
 
     def shutdown(self) -> None:
+        if sys.platform == "win32":
+            self._shutdown_windows()
+            return
         if self._shutdown:
             return
         self._shutdown = True
@@ -252,7 +480,14 @@ class DiskBackend:
             events_list.append((event_idx, event))
 
     def _writev_slot(self, buf_slot: int, file_offset: int) -> None:
-        written = os.pwritev(self._fd, self._store_slot_views[buf_slot], file_offset)
+        if sys.platform == "win32":
+            written = _windows_io(
+                self._fd, self._store_slot_views[buf_slot][0], file_offset, True
+            )
+        else:
+            written = os.pwritev(
+                self._fd, self._store_slot_views[buf_slot], file_offset
+            )
         if written < self._total_block_bytes:
             raise OSError(
                 f"Short write: expected {self._total_block_bytes} bytes, "
@@ -260,7 +495,14 @@ class DiskBackend:
             )
 
     def _readv_slot(self, buf_slot: int, file_offset: int) -> None:
-        bytes_read = os.preadv(self._fd, self._load_slot_views[buf_slot], file_offset)
+        if sys.platform == "win32":
+            bytes_read = _windows_io(
+                self._fd, self._load_slot_views[buf_slot][0], file_offset, False
+            )
+        else:
+            bytes_read = os.preadv(
+                self._fd, self._load_slot_views[buf_slot], file_offset
+            )
         if bytes_read < self._total_block_bytes:
             raise OSError(
                 f"Short read: expected {self._total_block_bytes} bytes, "
@@ -292,7 +534,8 @@ class DiskBackend:
         stream: torch.cuda.Stream,
     ) -> None:
         """GPU -> buffer (DMA) -> disk (pwritev), interleaved double-buffer."""
-        assert self._store_params is not None
+        if sys.platform != "win32":
+            assert self._store_params is not None
         n = self._num_buffer_slots
         # (DMA event, file offset) of the block already staged in each slot.
         pending: list[tuple[torch.Event, int] | None] = [None] * n
@@ -304,7 +547,10 @@ class DiskBackend:
                 prev[0].synchronize()
                 self._writev_slot(buf_slot, prev[1])
 
-            copy_blocks([gpu_blk], [buf_slot], self._store_params)
+            if sys.platform == "win32":
+                copy_blocks([gpu_blk], [0], self._store_slots[buf_slot])
+            else:
+                copy_blocks([gpu_blk], [buf_slot], self._store_params)
             ev = torch.Event()
             ev.record(stream)
             pending[buf_slot] = (ev, disk_slot * self._total_block_bytes)
@@ -321,7 +567,8 @@ class DiskBackend:
         stream: torch.cuda.Stream,
     ) -> None:
         """Disk (preadv) -> buffer -> GPU (DMA), interleaved double-buffer."""
-        assert self._load_params is not None
+        if sys.platform != "win32":
+            assert self._load_params is not None
         n = self._num_buffer_slots
         prev_dma_events: list[torch.Event | None] = [None] * n
 
@@ -333,7 +580,10 @@ class DiskBackend:
 
             self._readv_slot(buf_slot, disk_slot * self._total_block_bytes)
 
-            copy_blocks([buf_slot], [gpu_blk], self._load_params)
+            if sys.platform == "win32":
+                copy_blocks([0], [gpu_blk], self._load_slots[buf_slot])
+            else:
+                copy_blocks([buf_slot], [gpu_blk], self._load_params)
             ev = torch.Event()
             ev.record(stream)
             prev_dma_events[buf_slot] = ev

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import mmap
+import sys
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -429,7 +430,9 @@ def test_hisparse_shared_host_pool_uses_one_replicated_mmap(
         "barrier": tp_group.barrier,
         "creator_memory_check": hisparse_runtime_module.check_hisparse_host_memory,
         "populate_shard": populate_shard,
-        "num_segments": hisparse_runtime_module.REGION_SEGMENTS,
+        "num_segments": (
+            1 if sys.platform == "win32" else hisparse_runtime_module.REGION_SEGMENTS
+        ),
     }
     registration_ranges.assert_called_once_with([24, 40], 4, 4 * page)
     assert [

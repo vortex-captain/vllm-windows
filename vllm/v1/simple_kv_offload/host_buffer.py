@@ -4,6 +4,7 @@
 
 import mmap
 import os
+import sys
 
 import torch
 
@@ -36,13 +37,61 @@ def parse_hugepage_size(value: object) -> int | None:
     return HUGEPAGE_SIZES[key]
 
 
-def alloc_host_buffer(nbytes: int, hugepage_size: int | None = None) -> torch.Tensor:
+def alloc_host_buffer(
+    nbytes: int,
+    hugepage_size: int | None = None,
+    numa_node: int | None = None,
+) -> torch.Tensor:
     """Map and populate an int8 CPU tensor of whole backing pages.
 
     HugeTLB pages never fall back to ordinary pages.
     """
     page_size = hugepage_size or mmap.PAGESIZE
     nbytes = round_up(max(nbytes, 1), page_size)
+    if sys.platform == "win32":
+        from vllm.v1.kv_offload.cpu.windows_mmap import (
+            WindowsSharedMapping,
+            alloc_large_page_buffer,
+            large_page_minimum,
+            preferred_numa_node,
+        )
+
+        if numa_node is None:
+            numa_node = preferred_numa_node()
+        if hugepage_size is not None:
+            min_large = large_page_minimum()
+            if min_large <= 0 or hugepage_size != min_large:
+                raise ValueError(
+                    f"Windows only supports {min_large >> 20} MiB large pages; "
+                    f"got {hugepage_size >> 20} MiB"
+                )
+            try:
+                large_buf = alloc_large_page_buffer(nbytes, numa_node=numa_node)
+            except OSError as e:
+                raise RuntimeError(
+                    f"Cannot allocate {nbytes / 2**30:.2f} GiB of "
+                    f"{hugepage_size >> 20} MiB large pages: {e}"
+                ) from e
+            return torch.frombuffer(large_buf, dtype=torch.int8)
+        try:
+            if numa_node is not None:
+                mapping = WindowsSharedMapping(
+                    [(None, 0, nbytes)], private=True, numa_node=numa_node
+                )
+                try:
+                    mapping.unlink()
+                    _get_populate_write_fn(mapping)(mapping, 0, nbytes)
+                    return torch.frombuffer(mapping.buffer, dtype=torch.int8)
+                except BaseException:
+                    mapping.close()
+                    raise
+            buf = mmap.mmap(-1, nbytes, access=mmap.ACCESS_WRITE)
+            _get_populate_write_fn(buf)(buf, 0, nbytes)
+        except OSError as e:
+            raise RuntimeError(
+                f"Cannot allocate {nbytes / 2**30:.2f} GiB of CPU KV memory: {e}"
+            ) from e
+        return torch.frombuffer(buf, dtype=torch.int8)
     kind = f"{page_size >> 20} MiB HugeTLB" if hugepage_size else "ordinary"
     flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
     if hugepage_size:

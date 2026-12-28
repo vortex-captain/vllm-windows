@@ -326,35 +326,44 @@ def find_loaded_libraries(lib_name: str) -> list[str]:
             import torch
             cudart_path = os.getenv("VLLM_CUDART_SO_PATH", None)
             if cudart_path is None:
-                cuda_path = None
-                if os.environ.get("CUDA_HOME", None):
-                    cuda_path = os.environ.get("CUDA_HOME")
-                elif os.environ.get("CUDA_ROOT", None):
-                    cuda_path = os.environ.get("CUDA_ROOT")
-                elif os.environ.get("CUDA_PATH"):
-                    cuda_path = os.environ.get("CUDA_PATH", None)
+                cuda_path = (
+                    os.environ.get("CUDA_HOME")
+                    or os.environ.get("CUDA_ROOT")
+                    or os.environ.get("CUDA_PATH")
+                )
 
                 cuda_major_version = torch.version.cuda.split(
                     '.')[0] if torch.version.cuda else "12"
                 if cuda_major_version < "12":
                     cuda_major_version += "0"
+                dll_name = f"cudart64_{cuda_major_version}.dll"
+                cuda_bin_arch = (
+                    "arm64"
+                    if platform.machine().lower() in ("arm64", "aarch64")
+                    else "x64"
+                )
+                search_dirs: list[str] = []
                 if cuda_path:
-                    dll_bin_path = os.path.join(cuda_path, "bin")
-                    cuda_bin_arch = (
-                        "arm64"
-                        if platform.machine().lower() in ("arm64", "aarch64")
-                        else "x64"
-                    )
-                    arch_bin_path = os.path.join(cuda_path, "bin", cuda_bin_arch)
-                    if os.path.exists(arch_bin_path):
-                        dll_bin_path = arch_bin_path
-                    cudart_path = os.path.abspath(
-                        os.path.join(dll_bin_path, f"cudart64_{cuda_major_version}.dll"))
+                    search_dirs.extend([
+                        os.path.join(cuda_path, "bin", cuda_bin_arch),
+                        os.path.join(cuda_path, "bin"),
+                    ])
                 else:
                     nvcc_path = which("nvcc")
                     if nvcc_path:
-                        cudart_path = os.path.abspath(
-                            os.path.join(nvcc_path, f"cudart64_{cuda_major_version}.dll"))
+                        nvcc_dir = os.path.dirname(nvcc_path)
+                        search_dirs.extend([
+                            os.path.join(nvcc_dir, cuda_bin_arch),
+                            nvcc_dir,
+                        ])
+                search_dirs.append(
+                    os.path.join(os.path.dirname(torch.__file__), "lib")
+                )
+                for directory in search_dirs:
+                    candidate = os.path.abspath(os.path.join(directory, dll_name))
+                    if os.path.isfile(candidate):
+                        cudart_path = candidate
+                        break
                 if cudart_path:
                     os.environ["VLLM_CUDART_SO_PATH"] = cudart_path
                     logger.info('VLLM_CUDART_SO_PATH resolved to %s', cudart_path)

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -353,7 +354,8 @@ def allocate_hisparse_host_pools(
         barrier=tp_group.barrier,
         creator_memory_check=check_hisparse_host_memory,
         populate_shard=(tp_group.rank_in_group % local_world_size, local_world_size),
-        num_segments=REGION_SEGMENTS,
+        # A CUDA registration cannot span Windows mapping views.
+        num_segments=1 if sys.platform == "win32" else REGION_SEGMENTS,
     )
     pinned: list[torch.Tensor] = []
     try:
