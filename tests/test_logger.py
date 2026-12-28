@@ -316,13 +316,15 @@ def test_an_error_is_raised_when_custom_logging_config_file_does_not_exist(monke
     assert "File does not exist" in str(ex_info)
 
 
-def test_an_error_is_raised_when_custom_logging_config_is_invalid_json(monkeypatch):
+def test_an_error_is_raised_when_custom_logging_config_is_invalid_json(
+    monkeypatch, tmp_path
+):
     """This test calls _configure_vllm_root_logger again to test custom logging
     config behavior, however it fails before any change in behavior or
     configuration occurs."""
     monkeypatch.setenv("VLLM_CONFIGURE_LOGGING", "1")
 
-    with NamedTemporaryFile(encoding="utf-8", mode="w") as logging_config_file:
+    with (tmp_path / "config.json").open("w", encoding="utf-8") as logging_config_file:
         logging_config_file.write("---\nloggers: []\nversion: 1")
         logging_config_file.flush()
         monkeypatch.setenv("VLLM_LOGGING_CONFIG_PATH", logging_config_file.name)
