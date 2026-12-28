@@ -44,6 +44,7 @@ def f2(x):
 
 def test_trace_function_call():
     fd, path = tempfile.mkstemp()
+    os.close(fd)
     cur_dir = os.path.dirname(__file__)
     enable_trace_function_call(path, cur_dir)
     f1(1)
