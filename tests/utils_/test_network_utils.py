@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import socket
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 import zmq
@@ -296,6 +298,44 @@ def test_split_host_port():
 def test_join_host_port():
     assert join_host_port("127.0.0.1", 5555) == "127.0.0.1:5555"
     assert join_host_port("::1", 5555) == "[::1]:5555"
+
+
+def test_engine_zmq_local_and_remote_addresses(monkeypatch, tmp_path):
+    from vllm.v1.utils import get_engine_client_zmq_addr
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", ".")
+    host = "127.0.0.1"
+    assert get_engine_client_zmq_addr(False, host, 29550) == get_tcp_uri(host, 29550)
+    address = get_engine_client_zmq_addr(True, host)
+    assert address.startswith("ipc://") == zmq.has("ipc")
+    with network_utils.zmq_socket_ctx(address, zmq.ROUTER) as router:
+        endpoint = router.getsockopt_string(zmq.LAST_ENDPOINT)
+        with network_utils.zmq_socket_ctx(
+            endpoint, zmq.DEALER, bind=False, identity=b"engine"
+        ) as dealer:
+            dealer.send(b"HELLO")
+            assert router.poll(5000, zmq.POLLIN)
+            assert router.recv_multipart() == [b"engine", b"HELLO"]
+        if address.startswith("ipc://"):
+            assert Path(address.removeprefix("ipc://")).exists()
+    if sys.platform == "win32":
+        assert not list(tmp_path.iterdir())
+
+
+def test_local_zmq_path_byte_limit(monkeypatch):
+    # A slash and the UUID add 37 bytes to the UTF-8 base path.
+    base = "\u00e9" * 35
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", base)
+    address = network_utils.get_local_zmq_bind_address()
+    assert address.startswith("ipc://") == zmq.has("ipc")
+
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", base + "x")
+    address = network_utils.get_local_zmq_bind_address()
+    if sys.platform == "win32":
+        assert address == "tcp://127.0.0.1:0"
+    else:
+        assert address.startswith("ipc://")
 
 
 def test_zmq_socket_ctx_propagates_keyboard_interrupt():

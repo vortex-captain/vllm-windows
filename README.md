@@ -44,6 +44,12 @@ vLLM for Windows build & kernels. This repository will be updated when new versi
 2. Download the wheel from the release version of your preference (latest wheel [here](https://github.com/SystemPanic/vllm-windows/releases/latest)).
 3. Install it with ```pip install DOWNLOADED_WHEEL_PATH```
 
+Local engine startup, shared-memory broadcast and reader notifications use
+`ipc://` when all processes use an IPC-enabled PyZMQ build. The stock Windows
+wheel uses TCP instead. Use a short, writable `VLLM_RPC_BASE_PATH` to keep the
+socket path within Winsock's 107-byte limit; longer paths fall back to TCP.
+Frontend request and response sockets still use TCP on Windows.
+
 #### Building from source:
 
 A Visual Studio 2019 or newer is required to launch the compiler x64 environment. The installation path is referred in the instructions as VISUAL_STUDIO_INSTALL_PATH.

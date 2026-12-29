@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -19,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
+import zmq
 
 from vllm.distributed.device_communicators import shm_broadcast, shm_tensor_arena
 from vllm.distributed.device_communicators.shm_broadcast import (
@@ -949,6 +951,34 @@ def test_shm_tensor_arena_creation_checks_free_space():
         pytest.raises(RuntimeError, match="Insufficient space"),
     ):
         ShmTensorArena(n_reader=1, slot_bytes=256 << 20, n_slots=8)
+
+
+def test_local_queue_endpoints_with_fixed_port(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VLLM_RPC_BASE_PATH", ".")
+    monkeypatch.setenv("VLLM_PORT", str(get_open_port()))
+    writer = MessageQueue(1, 1, max_chunk_bytes=128, max_chunks=1)
+    handle = writer.export_handle()
+    assert handle.local_subscribe_addr and handle.local_notify_addr
+    addresses = (handle.local_subscribe_addr, handle.local_notify_addr)
+    scheme = "ipc://" if zmq.has("ipc") else "tcp://"
+    assert all(addr.startswith(scheme) for addr in addresses)
+    assert handle.local_subscribe_addr != handle.local_notify_addr
+
+    reader = MessageQueue.create_from_handle(handle, rank=0)
+    assert writer.local_socket.poll(5000, zmq.POLLIN)
+    writer.wait_until_ready()
+    assert reader.local_socket.poll(5000, zmq.POLLIN)
+    reader.wait_until_ready()
+    payload = b"x" * 256
+    writer.enqueue(payload)
+    assert reader.dequeue(timeout=5) == payload
+    del reader
+    if sys.platform == "win32" and zmq.has("ipc"):
+        paths = [Path(addr.removeprefix("ipc://")) for addr in addresses]
+        assert all(path.exists() for path in paths)
+        del writer
+        assert not any(path.exists() for path in paths)
 
 
 def test_remote_subscribe_addr_unique_concurrent_writers(

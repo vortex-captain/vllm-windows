@@ -3,8 +3,8 @@
 
 import contextlib
 import os
-import threading
 import platform
+import threading
 import weakref
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
@@ -25,7 +25,7 @@ from vllm.ray.ray_env import get_env_vars_to_copy
 from vllm.utils import numa_utils
 from vllm.utils.network_utils import (
     ZmqListener,
-    get_open_port,
+    get_local_zmq_bind_address,
     get_open_zmq_ipc_path,
     get_tcp_uri,
     make_zmq_listener,
@@ -1364,23 +1364,16 @@ def launch_core_engines(
     if parallel_config.enable_elastic_ep:
         handshake_local_only = False
 
-    rpc_port = parallel_config.data_parallel_rpc_port or get_open_port()
-    if platform.system() == "Windows":
-        handshake_local_only = False
-    handshake_address = get_engine_client_zmq_addr(handshake_local_only, host, rpc_port)
+    handshake_address = get_engine_client_zmq_addr(
+        handshake_local_only, host, parallel_config.data_parallel_rpc_port
+    )
 
-    if local_engines_only and dp_rank > 0:
+    separate_local_handshake = local_engines_only and dp_rank > 0
+    if separate_local_handshake:
         assert not handshake_local_only
-        if platform.system() == "Windows":
-            local_handshake_address = get_engine_client_zmq_addr(
-                handshake_local_only, host, get_open_port()
-            )
-        else:
-            local_handshake_address = get_open_zmq_ipc_path()
-        client_handshake_address = local_handshake_address
+        local_handshake_address = get_local_zmq_bind_address()
     else:
         local_handshake_address = handshake_address
-        client_handshake_address = None
 
     with zmq_socket_ctx(
         local_handshake_address, zmq.ROUTER, bind=True
@@ -1392,7 +1385,11 @@ def launch_core_engines(
                 executor_class=executor_class,
                 collect_stats=collect_stats,
                 handshake_address=handshake_address,
-                client_handshake_address=client_handshake_address,
+                client_handshake_address=(
+                    handshake_socket.getsockopt_string(zmq.LAST_ENDPOINT)
+                    if separate_local_handshake
+                    else None
+                ),
                 local_client=True,
                 local_engine_count=local_engine_count,
                 start_index=dp_rank,

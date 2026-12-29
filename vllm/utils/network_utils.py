@@ -38,9 +38,13 @@ class ZmqListener:
 
     def cleanup(self) -> None:
         self.close()
-        if self.address.startswith("ipc://"):
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(self.address.removeprefix("ipc://"))
+        cleanup_zmq_ipc_path(self.address)
+
+
+def cleanup_zmq_ipc_path(address: str) -> None:
+    if address.startswith("ipc://"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(address.removeprefix("ipc://"))
 
 
 def close_sockets(sockets: Sequence[zmq.Socket | zmq.asyncio.Socket]):
@@ -175,6 +179,20 @@ def get_tcp_uri(ip: str, port: int) -> str:
 def get_open_zmq_ipc_path() -> str:
     base_rpc_path = envs.VLLM_RPC_BASE_PATH
     return f"ipc://{base_rpc_path}/{uuid4()}"
+
+
+def get_local_zmq_bind_address(host: str = "127.0.0.1", port: int = 0) -> str:
+    """Prefer IPC for direct PyZMQ binds, not inherited socket listeners."""
+    if sys.platform == "win32" and not zmq.has("ipc"):
+        return get_tcp_uri(host, port)
+    address = get_open_zmq_ipc_path()
+    # Winsock's sun_path holds 108 bytes including the terminating NUL.
+    if sys.platform == "win32" and len(address.removeprefix("ipc://").encode()) >= 108:
+        logger.warning_once(
+            "Windows IPC path too long; using TCP. Shorten VLLM_RPC_BASE_PATH."
+        )
+        return get_tcp_uri(host, port)
+    return address
 
 
 def get_open_zmq_inproc_path() -> str:
@@ -346,6 +364,12 @@ def _get_zmq_socket_buffer_size() -> int:
     return -1
 
 
+def _zmq_socket_binds(socket_type: Any, bind: bool | None) -> bool:
+    if bind is None:
+        return socket_type not in (zmq.PUSH, zmq.SUB, zmq.XSUB)
+    return bind
+
+
 def make_zmq_socket(
     ctx: zmq.asyncio.Context | zmq.Context,  # type: ignore[name-defined]
     path: str,
@@ -367,8 +391,7 @@ def make_zmq_socket(
     socket = ctx.socket(socket_type)
     buf_size = _get_zmq_socket_buffer_size()
 
-    if bind is None:
-        bind = socket_type not in (zmq.PUSH, zmq.SUB, zmq.XSUB)
+    bind = _zmq_socket_binds(socket_type, bind)
     if listener is not None and not bind:
         raise ValueError("An inherited ZMQ listener requires bind=True")
 
@@ -469,8 +492,9 @@ def zmq_socket_ctx(
 ) -> Generator[zmq.Socket]:
     """Context manager for a ZMQ socket."""
     ctx = zmq.Context()  # type: ignore[attr-defined]
+    bound_ipc = None
     try:
-        yield make_zmq_socket(
+        sock = make_zmq_socket(
             ctx,
             path,
             socket_type,
@@ -478,8 +502,17 @@ def zmq_socket_ctx(
             identity=identity,
             router_handover=router_handover,
         )
+        if (
+            sys.platform == "win32"
+            and path.startswith("ipc://")
+            and _zmq_socket_binds(socket_type, bind)
+        ):
+            bound_ipc = sock.getsockopt_string(zmq.LAST_ENDPOINT)
+        yield sock
     except KeyboardInterrupt:
         logger.debug("Got Keyboard Interrupt.")
         raise
     finally:
         ctx.destroy(linger=linger)
+        if bound_ipc is not None:
+            cleanup_zmq_ipc_path(bound_ipc)
