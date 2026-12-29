@@ -28,7 +28,7 @@ def tracked() -> dict[str, str]:
     files = {}
     for root, dirs, names in os.walk("."):
         for name in dirs + names:
-            path = os.path.normpath(os.path.join(root, name))
+            path = Path(root, name).as_posix()
             if os.path.islink(path):
                 files[path] = "120000"
             elif os.path.isfile(path):
