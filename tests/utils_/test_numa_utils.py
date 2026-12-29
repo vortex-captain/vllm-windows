@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import pathlib
 from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
@@ -115,7 +116,6 @@ def _patch_pct_gates(
     the test pick which Granite Rapids SKU appears in the fake
     `/proc/cpuinfo` `model name` (only used when `model_match=True`).
     """
-    import pathlib
     from io import StringIO
 
     import regex as re
@@ -141,7 +141,7 @@ def _patch_pct_gates(
     cpulist_by_node = cpulist_by_node or {}
 
     def fake_read_text(self, *args, **kwargs):
-        path_str = str(self)
+        path_str = self.as_posix()
         if path_str.endswith("/cpulist") and "/sys/devices/system/node" in path_str:
             match = re.search(r"/node(\d+)/cpulist$", path_str)
             if match:
@@ -534,7 +534,7 @@ def test_log_numactl_show(monkeypatch):
 def test_get_numactl_executable_points_to_fixed_wrapper(monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/numactl")
     executable, debug_str = numa_utils._get_numactl_executable()
-    assert executable.endswith("/vllm/utils/numa_wrapper.sh")
+    assert pathlib.Path(executable).as_posix().endswith("/vllm/utils/numa_wrapper.sh")
     assert "_VLLM_INTERNAL_NUMACTL_ARGS" in debug_str
 
 
@@ -644,7 +644,7 @@ def _patch_auto_numa(
     real_read_text = numa_utils.Path.read_text
 
     def read_text(path, *args, **kwargs):
-        if str(path).startswith("/sys/devices/system/node/node"):
+        if path.as_posix().startswith("/sys/devices/system/node/node"):
             return node_cpus
         return real_read_text(path, *args, **kwargs)
 
