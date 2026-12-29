@@ -493,9 +493,12 @@ steps:
   - vllm/model_executor/layers/attention
   - vllm/utils/flashinfer.py
   - tests/kernels/attention
+  - vllm/vllm_flash_attn/
+  - tests/vllm_flash_attn/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/attention
+    - pytest -v -s tests/vllm_flash_attn/
   mirror:
     amd:
       label: ":amd: (MI300) Attention Kernels"
