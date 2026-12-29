@@ -129,6 +129,7 @@ def test_action_pin_check_accepts_immutable_and_local_actions(tmp_path):
     )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell")
 @pytest.mark.parametrize("dockerfile", ["Dockerfile.rocm", "Dockerfile.rocm_gfx1250"])
 @pytest.mark.parametrize("hash_mode", ["valid", "invalid"])
 def test_rocm_source_rebuild_verifies_requirement_hashes(
