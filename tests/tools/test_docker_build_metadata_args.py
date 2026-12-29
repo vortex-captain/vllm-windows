@@ -17,6 +17,9 @@ def run_helper(
     env: dict[str, str] | None = None,
     path: str | None = None,
 ) -> list[str]:
+    if os.name == "nt":
+        pytest.skip("Docker metadata script requires Bash and a POSIX environment")
+
     helper_env = {"PATH": path or os.environ["PATH"]}
     if env:
         helper_env.update(env)
