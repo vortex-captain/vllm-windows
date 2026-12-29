@@ -490,6 +490,10 @@ def mp_function(**kwargs):
     test_logger.debug("This is a subprocess debug message: %s.", kwargs.get("b"))
 
 
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(),
+    reason="fork is not supported on this platform",
+)
 def test_caplog_mp_fork(caplog_vllm, caplog_mp_fork):
     with caplog_vllm.at_level(logging.DEBUG, logger="vllm"), caplog_mp_fork():
         import multiprocessing
