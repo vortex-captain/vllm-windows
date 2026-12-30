@@ -9,15 +9,18 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm.utils.extensible_tensor import ExtensibleTensor
-from vllm.utils.vmm_driver import vmm_unavailable_reason
+from vllm.utils.vmm_driver import (
+    MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+    vmm_unavailable_reason,
+)
 
 # Each test runs in its own process: touching the driver here would initialize
 # CUDA in the pytest parent and break later fork-based tests in the shard.
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
-def _skip_unless_vmm() -> None:
-    if (reason := vmm_unavailable_reason()) is not None:
+def _skip_unless_vmm(export_handle_types: int = 0) -> None:
+    if (reason := vmm_unavailable_reason(export_handle_types)) is not None:
         pytest.skip(f"VMM unavailable: {reason}")
 
 
@@ -236,29 +239,22 @@ def test_release_physical_keeps_addresses() -> None:
 def test_only_posix_fd_importers_get_a_posix_fd(posix_fd_importer: bool) -> None:
     """LMCache MP imports the committed memory through POSIX file descriptors;
     every other extensible tensor keeps the driver's default handle types."""
-    _skip_unless_vmm()
+    export_handle_types = (
+        MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR if posix_fd_importer else 0
+    )
+    _skip_unless_vmm(export_handle_types)
     import ctypes
     import os
 
-    from vllm.utils.vmm_driver import (
-        MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
-        get_vmm_driver,
-    )
+    from vllm.utils.vmm_driver import get_vmm_driver
 
     driver = get_vmm_driver()
     et = ExtensibleTensor(
         4096,
         device="cuda",
-        export_handle_types=(
-            MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR if posix_fd_importer else 0
-        ),
+        export_handle_types=export_handle_types,
     )
     try:
-        if os.name == "nt" and posix_fd_importer:
-            # Windows CUDA rejects POSIX handles at allocation, not export.
-            with pytest.raises(RuntimeError, match=r"GPU driver error (1|801):"):
-                et.resize_per_segment_(4096)
-            return
         et.resize_per_segment_(4096)
         handle = ctypes.c_ulonglong()
         assert (
