@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU tests for the FlashAttention wrapper's input layout contract."""
+"""CPU tests for FlashAttention support checks and input layouts."""
 
 import importlib.util
 import sys
+from importlib.machinery import ModuleSpec
 from importlib.metadata import distribution
 from pathlib import Path
 from types import ModuleType
@@ -11,6 +12,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
+import vllm.platforms as platforms
+from vllm.platforms.interface import DeviceCapability, Platform
 
 
 @pytest.fixture
@@ -30,6 +34,43 @@ def flash_attn_interface():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _setup_fa4(flash_attn_interface, monkeypatch, major: int):
+    class TestPlatform(Platform):
+        @classmethod
+        def get_device_capability(cls, device_id: int = 0) -> DeviceCapability:
+            return DeviceCapability(major, 0)
+
+    flash_attn_interface.FA4_AVAILABLE = True
+    monkeypatch.setitem(vars(platforms), "current_platform", TestPlatform())
+    cutlass = importlib.util.module_from_spec(ModuleSpec("cutlass", loader=None))
+    monkeypatch.setitem(sys.modules, "cutlass", cutlass)
+
+
+@pytest.mark.parametrize("major", [9, 10, 11, 12])
+def test_fa4_supported_capability_families(flash_attn_interface, monkeypatch, major):
+    _setup_fa4(flash_attn_interface, monkeypatch, major)
+
+    assert flash_attn_interface.is_fa_version_supported(4)
+    assert flash_attn_interface.fa_version_unsupported_reason(4) is None
+
+
+def test_fa4_rejects_unsupported_capability_family(flash_attn_interface, monkeypatch):
+    _setup_fa4(flash_attn_interface, monkeypatch, major=8)
+
+    assert not flash_attn_interface.is_fa_version_supported(4)
+    assert "12.x" in flash_attn_interface.fa_version_unsupported_reason(4)
+
+
+def test_fa4_requires_cutlass_dsl_runtime(flash_attn_interface, monkeypatch):
+    _setup_fa4(flash_attn_interface, monkeypatch, major=9)
+    monkeypatch.setitem(sys.modules, "cutlass", None)
+
+    assert not flash_attn_interface.is_fa_version_supported(4)
+    assert flash_attn_interface.fa_version_unsupported_reason(4) == (
+        "FA4 requires the nvidia-cutlass-dsl runtime"
+    )
 
 
 @pytest.mark.parametrize("batch_size", [1, 3])
