@@ -4,6 +4,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import sys
 import time
 from argparse import ArgumentError, ArgumentParser
 from types import TracebackType
@@ -12,6 +13,9 @@ from typing import BinaryIO, Self
 import requests
 
 from vllm.utils.network_utils import join_host_port
+
+if sys.platform == "win32":
+    from . import _windows
 
 
 class ServerProcess:
@@ -63,11 +67,14 @@ class ServerProcess:
         self.launch_time = time.monotonic()
         self._server_process = subprocess.Popen(
             self.server_cmd,
-            start_new_session=True,
+            start_new_session=sys.platform != "win32",
+            creationflags=_windows.CREATE_SUSPENDED if sys.platform == "win32" else 0,
             stdout=stdout,
             stderr=subprocess.STDOUT if log is not None else None,
             env=env,
         )
+        if sys.platform == "win32":
+            self._job = _windows.ServerJob(self._server_process)
         self._stopped = False
 
     def stop(self, *, grace_period: float | None = None) -> bool:
@@ -90,9 +97,12 @@ class ServerProcess:
 
     def _kill_group(self, timeout: float | None = None) -> None:
         server_process = self._server_process
-        # start_new_session makes the server PID the PGID, even after it exits.
-        with contextlib.suppress(OSError):
-            os.killpg(server_process.pid, signal.SIGKILL)
+        if sys.platform == "win32":
+            self._job.terminate()
+        else:
+            # start_new_session makes the server PID the PGID, even after it exits.
+            with contextlib.suppress(OSError):
+                os.killpg(server_process.pid, signal.SIGKILL)
         server_process.wait(timeout=timeout)
         self._stopped = True
 
