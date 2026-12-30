@@ -254,6 +254,11 @@ def test_only_posix_fd_importers_get_a_posix_fd(posix_fd_importer: bool) -> None
         ),
     )
     try:
+        if os.name == "nt" and posix_fd_importer:
+            # Windows CUDA rejects POSIX handles at allocation, not export.
+            with pytest.raises(RuntimeError, match=r"GPU driver error (1|801):"):
+                et.resize_per_segment_(4096)
+            return
         et.resize_per_segment_(4096)
         handle = ctypes.c_ulonglong()
         assert (
