@@ -9,7 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from io import BytesIO
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import TemporaryDirectory
 
 import aiohttp
 import numpy as np
@@ -85,28 +85,29 @@ async def test_fetch_image_base64(
     )
     url_image = url_images[raw_image_url]
 
+    image_format = Image.registered_extensions()[suffix]
     try:
-        mime_type = Image.MIME[Image.registered_extensions()[suffix]]
+        mime_type = Image.MIME[image_format]
     except KeyError:
         try:
             mime_type = mimetypes.types_map[suffix]
         except KeyError:
             pytest.skip("No MIME type")
 
-    with NamedTemporaryFile(suffix=suffix) as f:
+    with BytesIO() as buffer:
         try:
-            url_image.save(f.name)
+            url_image.save(buffer, image_format)
         except Exception as e:
             if e.args[0] == "cannot write mode RGBA as JPEG":
                 pytest.skip("Conversion not supported")
 
             raise
 
-        base64_image = base64.b64encode(f.read()).decode("utf-8")
+        base64_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
         data_url = f"data:{mime_type};base64,{base64_image}"
 
         data_image_sync = connector.fetch_image(data_url)
-        if _image_equals(url_image, Image.open(f)):
+        if _image_equals(url_image, Image.open(buffer)):
             assert _image_equals(url_image, data_image_sync)
         else:
             pass  # Lossy format; only check that image can be opened
@@ -235,9 +236,9 @@ async def test_fetch_image_data_url_with_params():
     connector = MediaConnector()
 
     image = Image.new("RGB", (4, 4), color=(255, 0, 0))
-    with NamedTemporaryFile(suffix=".png") as f:
-        image.save(f.name)
-        base64_image = base64.b64encode(f.read()).decode("utf-8")
+    with BytesIO() as buffer:
+        image.save(buffer, "PNG")
+        base64_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
 
     data_url = f"data:image/png;charset=utf-8;base64,{base64_image}"
     image_sync = connector.fetch_image(data_url)
