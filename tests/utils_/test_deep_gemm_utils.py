@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -8,9 +9,12 @@ import pytest
 import vllm.utils.deep_gemm as dg
 
 
-def _make_exe(path: Path) -> None:
+def _make_exe(path: Path) -> Path:
+    if sys.platform == "win32":
+        path = path.with_suffix(".cmd")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(mode=0o755)
+    return path
 
 
 @pytest.fixture
@@ -67,7 +71,7 @@ def test_deep_gemm_needs_nvcc_12_9(
     default_cuda_home: Path, release: str, supported: bool
 ):
     """DeepGEMM's JIT aborts the engine below nvcc 12.9."""
-    nvcc = default_cuda_home / "bin" / "nvcc"
-    _make_exe(nvcc)
-    nvcc.write_text(f"#!/bin/sh\necho 'Cuda compilation tools, release {release}'\n")
+    nvcc = _make_exe(default_cuda_home / "bin" / "nvcc")
+    echo = "@echo" if sys.platform == "win32" else "#!/bin/sh\necho"
+    nvcc.write_text(f"{echo} Cuda compilation tools, release {release}\n")
     assert dg.is_deep_gemm_supported() is supported
