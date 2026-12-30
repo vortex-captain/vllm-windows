@@ -68,6 +68,9 @@ def run_build(
     FAILURE=appear those of APPEARS refs once they appear, FAILURE=fetch-main and
     FAILURE=merge-base the lookup of main. FAKE_CLOCK=<file> makes every `date` call
     advance a minute; REAL_SLEEP=1 makes `sleep` real."""
+    if os.name == "nt":
+        pytest.skip("ROCm build script requires Bash and a POSIX environment")
+
     (tmp_path / "docker").symlink_to(ROOT / "docker")
     (tmp_path / ".buildkite").symlink_to(ROOT / ".buildkite")
     fake = tmp_path / "bin"
