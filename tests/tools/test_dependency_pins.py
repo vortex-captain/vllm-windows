@@ -231,7 +231,7 @@ def test_hybrid_test_deps_pins_agree_and_build_tools_are_hashed():
         (
             {"mamba_ssm": "2.3.0", "causal_conv1d": "1.6.0"},
             None,
-            ["/opt/hybrid-test-deps-commits.txt is missing"],
+            [f"{Path('/opt/hybrid-test-deps-commits.txt')} is missing"],
         ),
         (
             {"mamba_ssm": "2.3.0", "causal_conv1d": "1.6.0"},
