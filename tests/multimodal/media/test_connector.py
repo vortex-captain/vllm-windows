@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import aiohttp
@@ -152,36 +153,28 @@ async def test_fetch_image_local_files(image_url: str):
         local_connector = MediaConnector(allowed_local_media_path=temp_dir)
 
         origin_image = connector.fetch_image(image_url)
+        image_path = Path(temp_dir) / os.path.basename(image_url)
         origin_image.save(
-            os.path.join(temp_dir, os.path.basename(image_url)),
+            image_path,
             quality=100,
             icc_profile=origin_image.info.get("icc_profile"),
         )
 
-        image_async = await local_connector.fetch_image_async(
-            f"file://{temp_dir}/{os.path.basename(image_url)}"
-        )
-        image_sync = local_connector.fetch_image(
-            f"file://{temp_dir}/{os.path.basename(image_url)}"
-        )
+        image_async = await local_connector.fetch_image_async(image_path.as_uri())
+        image_sync = local_connector.fetch_image(image_path.as_uri())
         # Check that the images are equal
         assert not ImageChops.difference(image_sync, image_async).getbbox()
 
+        outside_uri = (image_path.parent / ".." / image_path.name).as_uri()
         with pytest.raises(ValueError, match="must be a subpath"):
-            await local_connector.fetch_image_async(
-                f"file://{temp_dir}/../{os.path.basename(image_url)}"
-            )
+            await local_connector.fetch_image_async(outside_uri)
         with pytest.raises(VLLMValidationError, match="Cannot load local files"):
-            await connector.fetch_image_async(
-                f"file://{temp_dir}/../{os.path.basename(image_url)}"
-            )
+            await connector.fetch_image_async(outside_uri)
 
         with pytest.raises(ValueError, match="must be a subpath"):
-            local_connector.fetch_image(
-                f"file://{temp_dir}/../{os.path.basename(image_url)}"
-            )
+            local_connector.fetch_image(outside_uri)
         with pytest.raises(VLLMValidationError, match="Cannot load local files"):
-            connector.fetch_image(f"file://{temp_dir}/../{os.path.basename(image_url)}")
+            connector.fetch_image(outside_uri)
 
 
 @pytest.mark.asyncio
@@ -210,18 +203,16 @@ async def test_fetch_image_local_files_with_space_in_name(image_url: str):
         local_connector = MediaConnector(allowed_local_media_path=temp_dir)
 
         origin_image = connector.fetch_image(image_url)
-        filename = "file name with space.jpg"
+        image_path = Path(temp_dir) / "file name with space.jpg"
         origin_image.save(
-            os.path.join(temp_dir, filename),
+            image_path,
             quality=100,
             icc_profile=origin_image.info.get("icc_profile"),
         )
 
         try:
-            image_async = await local_connector.fetch_image_async(
-                f"file://{temp_dir}/{filename}"
-            )
-            image_sync = local_connector.fetch_image(f"file://{temp_dir}/{filename}")
+            image_async = await local_connector.fetch_image_async(image_path.as_uri())
+            image_sync = local_connector.fetch_image(image_path.as_uri())
         except FileNotFoundError as e:
             pytest.fail(f"Failed to fetch image with space in name: {e}")
         # Check that the images are equal
