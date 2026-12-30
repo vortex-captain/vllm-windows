@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import errno
 import json
 import multiprocessing
 import os
@@ -150,8 +151,9 @@ def _assert_endpoint_reserved(address: str) -> None:
     else:
         competitor = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         bind_address = ("127.0.0.1", int(address.rsplit(":", 1)[1]))
-    with competitor, pytest.raises(OSError, match="Address already in use"):
+    with competitor, pytest.raises(OSError) as exc_info:
         competitor.bind(bind_address)
+    assert exc_info.value.errno == errno.EADDRINUSE
 
 
 @pytest.mark.parametrize("scheme", ["tcp", "ipc"])
