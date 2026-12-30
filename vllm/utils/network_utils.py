@@ -241,6 +241,9 @@ def _get_open_port(
         while True:
             try:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    if sys.platform == "win32":
+                        # Otherwise a wildcard bind can miss a port in use on localhost.
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                     s.bind(("", port))
                     return port
             except OSError:
