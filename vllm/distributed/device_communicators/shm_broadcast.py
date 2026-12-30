@@ -18,7 +18,6 @@ from pickle import PickleBuffer
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
-import os
 import torch
 import torch.distributed as dist
 import zmq
@@ -39,11 +38,10 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.cpu_resource_utils import check_cgroup_memory_available
 from vllm.utils.network_utils import (
+    cleanup_zmq_ipc_path,
     get_ip,
-    get_open_port,
+    get_local_zmq_bind_address,
     get_open_zmq_inproc_path,
-    get_open_zmq_ipc_path,
-    get_tcp_uri,
     is_valid_ipv6_address,
 )
 
@@ -545,21 +543,18 @@ class MessageQueue:
             # message. otherwise, we will only receive the first subscription
             # see http://api.zeromq.org/3-3:zmq-setsockopt for more details
             self.local_socket.setsockopt(XPUB_VERBOSE, True)
-            if sys.platform == "win32":
-                local_host = os.getenv("VLLM_HOST", "127.0.0.1")
-                local_subscribe_addr = get_tcp_uri(local_host, get_open_port())
-                local_notify_addr = get_tcp_uri(local_host, get_open_port())
-            else:
-                local_subscribe_addr = get_open_zmq_ipc_path()
-                # Create the notification side of the SpinCondition
-                local_notify_addr = get_open_zmq_ipc_path()
-
-            logger.debug("Binding to %s", local_subscribe_addr)
-            self.local_socket.bind(local_subscribe_addr)
+            local_host = os.getenv("VLLM_HOST", "127.0.0.1")
+            self.local_socket.bind(get_local_zmq_bind_address(local_host))
+            local_subscribe_addr = self._local_endpoint(self.local_socket)
 
             self.current_idx = 0
             self._spin_condition = SpinCondition(
-                is_reader=False, context=context, notify_address=local_notify_addr
+                is_reader=False,
+                context=context,
+                notify_address=get_local_zmq_bind_address(local_host),
+            )
+            local_notify_addr = self._local_endpoint(
+                self._spin_condition.local_notify_socket
             )
         else:
             self.buffer = None  # type: ignore
@@ -609,6 +604,12 @@ class MessageQueue:
         self._close_zmq_on_collect(context)
 
         logger.debug("vLLM message queue communication handle: %s", self.handle)
+
+    def _local_endpoint(self, socket: zmq.Socket) -> str:
+        address = socket.getsockopt_string(zmq.LAST_ENDPOINT)
+        if sys.platform == "win32" and address.startswith("ipc://"):
+            weakref.finalize(self, cleanup_zmq_ipc_path, address)
+        return address
 
     def _close_zmq_on_collect(self, context: zmq.Context) -> None:
         # pyzmq's Context.__del__ can block forever in term() when the context
